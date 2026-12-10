@@ -27,6 +27,17 @@ Android NDK
 
 Downloaded from https://developer.android.com/ndk/downloads .
 
+ANGLE
+-----
+
+* angle-x64-2026-12-06.zip
+
+Downloaded from https://github.com/mmozeiko/build-angle/releases/tag/2026-12-06 ,
+a weekly automated Windows build of ANGLE. Only libEGL.dll and libGLESv2.dll
+are used. To update, download a newer angle-x64-<date>.zip, change
+``version`` in tasks/angle.py to match, and update the ANGLE version and
+git hash in the comment above it (``strings libGLESv2.dll | grep 'ANGLE '``).
+
 Live2D Cubism SDK for Native
 ----------------------------
 
