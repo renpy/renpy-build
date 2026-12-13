@@ -526,7 +526,7 @@ def split_renpy(directory):
             plat.rename(full_fn, os.path.join(private, fn))
             continue
 
-        if fn == "public_key.pem":
+        if fn in ("public_key.pem", "public_key_mldsa.pem"):
             plat.rename(full_fn, os.path.join(private, fn))
             continue
 
