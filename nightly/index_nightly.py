@@ -32,6 +32,7 @@ def directory(name, full):
             ".build_cache",
             "updates.json",
             "updates.ecdsa",
+            "updates.mldsa",
             "updates.json.sig",
             "index.html",
             "date.txt",
