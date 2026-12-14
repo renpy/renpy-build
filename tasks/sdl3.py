@@ -31,6 +31,7 @@ def unpack(c: Context):
         c.patch("sdl3-ios27-statusbar.diff")
         c.patch("sdl3-macos-colorspace.diff")
         c.patch("sdl3-windows-ime-candidates.diff")
+        c.patch("sdl3-windows-iostream-errors.diff")
 
 
 @task(platforms="all")
