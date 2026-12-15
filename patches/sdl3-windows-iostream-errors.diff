@@ -1,0 +1,34 @@
+--- a/src/io/SDL_iostream.c
++++ b/src/io/SDL_iostream.c
+@@ -156,7 +156,8 @@
+     LARGE_INTEGER size;
+ 
+     if (!GetFileSizeEx(iodata->h, &size)) {
+-        return WIN_SetError("windows_file_size");
++        WIN_SetError("windows_file_size");
++        return -1;
+     }
+ 
+     return size.QuadPart;
+@@ -172,7 +173,6 @@
+     if ((whence == SDL_IO_SEEK_CUR) && (iodata->left)) {
+         offset -= iodata->left;
+     }
+-    iodata->left = 0;
+ 
+     switch (whence) {
+     case SDL_IO_SEEK_SET:
+@@ -191,8 +191,12 @@
+ 
+     windowsoffset.QuadPart = offset;
+     if (!SetFilePointerEx(iodata->h, windowsoffset, &windowsoffset, windowswhence)) {
+-        return WIN_SetError("Error seeking in datastream");
++        WIN_SetError("Error seeking in datastream");
++        return -1;
+     }
++
++    // A failed seek doesn't move the file pointer, so the buffered data is only discarded on success.
++    iodata->left = 0;
+     return windowsoffset.QuadPart;
+ }
+ 
