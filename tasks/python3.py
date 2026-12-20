@@ -1,19 +1,19 @@
-from renpybuild.context import Context
-from renpybuild.task import task, annotator
-
-import tomllib
 import hashlib
+import tomllib
 from pathlib import Path
 
-version = "3.12.8"
-win_version = "3.12.7"
-web_version = "3.12.8"
+from renpybuild.context import Context
+from renpybuild.task import annotator, task
+
+version = "3.14.3"
+win_version = "3.14.3"
+web_version = "3.14.3"
 
 
 @annotator
 def annotate(c: Context):
-    c.var("pythonver", "python3.12")
-    c.var("pycver", "312")
+    c.var("pythonver", "python3.14")
+    c.var("pycver", "314")
 
     c.include("{{ install }}/include/{{ pythonver }}")
 
@@ -31,12 +31,21 @@ def unpack_windows(c: Context):
     c.clean()
     c.var("version", win_version)
 
-    if (c.root / "unpacked" / "cpython-mingw").exists():
-        c.var("repo", "{{ c.root }}/unpacked/cpython-mingw")
-    else:
+    download_dir = c.expand("{{ tmp }}/downloads/cpython-mingw-{{ version }}")
+    if not c.path(download_dir).exists():
         c.var("repo", "https://github.com/msys2-contrib/cpython-mingw")
+        c.clone("{{ repo }}", "--branch mingw-v{{ version }}", directory=download_dir)
 
-    c.clone("{{ repo }}", "--branch mingw-v{{ version }}")
+    c.copytree(download_dir, "cpython-mingw")
+
+
+def patch_common(c: Context):
+    c.copy(
+        "{{ source }}/Python-{{ version }}-Setup.local",
+        "Modules/Setup.local",
+    )
+
+    c.patch("Python-{{ version }}/static-hacl.diff")
 
 
 @task(kind="arch", platforms="linux,mac,ios")
@@ -44,11 +53,10 @@ def patch_posix(c: Context):
     c.var("version", version)
 
     c.chdir("Python-{{ version }}")
-    c.patch("Python-{{ version }}/cross-darwin.diff")
 
-    # Needs to be here because we use the Linux version of ssl.py on windows,
-    # during a full build, not the patched Windows version.
-    c.patch("Python-{{ version }}/fix-ssl-dont-use-enum_certificates.diff")
+    patch_common(c)
+
+    c.patch("Python-{{ version }}/cross-darwin.diff")
 
     c.run(""" autoreconf -vfi """)
 
@@ -71,8 +79,10 @@ def patch_windows(c: Context):
     c.var("version", win_version)
 
     c.chdir("cpython-mingw")
+
+    patch_common(c)
+
     c.patch("Python-{{ version }}/single-dllmain.diff")
-    c.patch("Python-{{ version }}/no-af-hyperv.diff")
 
     c.run(""" autoreconf -vfi """)
 
@@ -86,6 +96,8 @@ def common(c: Context):
         c.var("version", version)
         c.env("CONFIG_SITE", "config.site")
         c.env("PYTHON_FOR_BUILD", "{{ host }}/bin/python3")
+        c.env("MODULE_BUILDTYPE", "static")
+        c.env("LIBHACL_LDEPS_LIBTYPE", "STATIC")
 
     if c.platform == "windows":
         c.chdir("cpython-mingw")
@@ -99,12 +111,21 @@ def common(c: Context):
 
 
 def common_post(c: Context):
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup.stdlib")
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup")
-
     c.run("""{{ make }}""")
-
     c.run("""{{ make }} install""")
+
+    # Add things that Python does not archive into libpython.
+    files: list[str] = []
+
+    # HACL files.
+    hacl_dir = c.path("{{ build }}/Python-{{ version }}/Modules/_hacl")
+    files += [str(f) for f in hacl_dir.glob("*.o")]
+
+    # Expat files.
+    expat_dir = c.path("{{ build }}/Python-{{ version }}/Modules/expat")
+    files += [str(f) for f in expat_dir.glob("*.o")]
+
+    c.run("{{ AR }} rcs {{ install }}/lib/lib{{ pythonver }}.a " + " ".join(files))
 
     c.copy("{{ host }}/bin/python3", "{{ install }}/bin/hostpython3")
 
@@ -116,15 +137,16 @@ def common_post(c: Context):
 
 @task(kind="arch", platforms="linux,mac")
 def build_posix(c: Context):
-
     common(c)
 
     c.run("""
         {{configure}} {{ cross_config }}
         --prefix="{{ install }}"
-        --enable-ipv6
         --with-build-python={{host}}/bin/python3
         --with-ensurepip=no
+        --enable-ipv6
+        --without-mimalloc
+        --disable-test-modules
         """)
 
     common_post(c)
@@ -180,22 +202,20 @@ def build_windows(c: Context):
 
     c.env("MSYSTEM", "MINGW")
     c.env("CFLAGS", "{{ CFLAGS }} ")
-
-    with open(c.path("config.site"), "a") as f:
-        f.write("ac_cv_func_mktime=yes")
-
-    # Force a recompile.
-    with open(c.path("Modules/timemodule.c"), "a") as f:
-        f.write("/* MKTIME FIX */\n")
-
-    c.env("CFLAGS", "{{ CFLAGS }} -Wno-implicit-function-declaration")
+    c.env("LIBS", "-lws2_32 -lcrypt32")
 
     c.run("""
-          {{configure}} {{ cross_config }}
-          --enable-shared
-          --prefix="{{ install }}"
-          --with-build-python={{host}}/bin/python3
-          --with-ensurepip=no
+        {{configure}} {{ cross_config }}
+        --prefix="{{ install }}"
+        --with-build-python={{host}}/bin/python3
+        --enable-shared
+        --without-static-libpython
+        --with-openssl={{ install }}
+        --with-openssl-rpath=no
+        --with-ensurepip=no
+        --disable-ipv6
+        --without-mimalloc
+        --disable-test-modules
     """)
 
     common_post(c)
@@ -203,7 +223,6 @@ def build_windows(c: Context):
 
 @task(kind="arch", platforms="web")
 def build_web(c: Context):
-
     c.var("version", web_version)
 
     c.clean()
@@ -292,7 +311,6 @@ def get_uv_lock_requirements(lock_path: str | Path) -> list[str]:
 
 @task(kind="arch", platforms="all", always=True)
 def pip(c: Context):
-
     lock_path = c.path("{{renpy}}/uv.lock")
 
     with open(lock_path, "rb") as f:
