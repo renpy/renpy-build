@@ -8,7 +8,7 @@ mingw_version_tag = "20241217"
 mingw_version = f"llvm-mingw-{mingw_version_tag}-ucrt-ubuntu-20.04-x86_64"
 
 @task(kind="cross", platforms="windows")
-def download(c: Context):
+def download_windows(c: Context):
 
     c.var("mingw_version_tag", mingw_version_tag)
     c.var("mingw_version", mingw_version)
@@ -20,7 +20,7 @@ def download(c: Context):
 
 
 @task(kind="cross", platforms="windows")
-def unpack(c: Context):
+def unpack_windows(c: Context):
     c.var("mingw_version", mingw_version)
 
     c.clean("{{cross}}")
