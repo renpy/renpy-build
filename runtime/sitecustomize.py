@@ -159,32 +159,53 @@ if RENPY_PLATFORM.startswith("ios-"):
 # Web ##########################################################################
 
 
-def unpack_web():
+# The minimum time, in seconds, between yields to the browser while unpacking the web archive, other than the first
+# and last. This matches the interval Ren'Py uses while loading scripts.
+WEB_UNPACK_YIELD_INTERVAL = 0.015
+
+
+def unpack_web(archive="/game.zip", root="/"):
     """
-    This unpacks the web archive.
+    This unpacks the web archive at `archive` into the directory `root`.
+
+    Progress is reported to the page every 25 entries and on the last one. At those points, this yields to the
+    browser so it can draw the progress bar and handle events, but only on the first and last, or when more than
+    WEB_UNPACK_YIELD_INTERVAL seconds have passed since the previous yield returned. Each yield takes a few
+    milliseconds, so yielding every 25 entries made unpacking games with many small files much slower.
     """
 
     import zipfile
     import emscripten
     import calendar
+    import time
 
     print()
     print("Unpacking...")
 
-    zf = zipfile.ZipFile("/game.zip", "r")
+    zf = zipfile.ZipFile(archive, "r")
 
     infolist = zf.infolist()
 
+    # The time.perf_counter() value when the last yield returned, or None before the first.
+    last_yield = None
+
     for i, zi in enumerate(infolist):
-        zf.extract(zi, "/")
+        zf.extract(zi, root)
 
         # Restore file modification time as zipfile does not
         mtime = calendar.timegm(zi.date_time + (0, 0, -1))
-        os.utime("/" + zi.filename, (mtime, mtime))
+        os.utime(os.path.join(root, zi.filename), (mtime, mtime))
 
         if i % 25 == 0 or i == len(infolist) - 1:
             emscripten.run_script(f"""progress({i + 1}, {len(infolist)});""")
-            emscripten.sleep(0)
+
+            if (
+                last_yield is None
+                or i == len(infolist) - 1
+                or time.perf_counter() - last_yield > WEB_UNPACK_YIELD_INTERVAL
+            ):
+                emscripten.sleep(0)
+                last_yield = time.perf_counter()
 
     zf.close()
 
