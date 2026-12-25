@@ -50,6 +50,11 @@
 
     #canvas {
       background: #000;
+
+      /* SDL sets an inline touch-action of none on the canvas, which stops the
+         browser from zooming the page. Let two fingers zoom and pan the page,
+         while one finger still goes to the game. */
+      touch-action: pinch-zoom !important;
     }
 
     .visible {
