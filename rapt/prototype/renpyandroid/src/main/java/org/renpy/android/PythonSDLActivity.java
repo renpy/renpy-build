@@ -685,7 +685,7 @@ public class PythonSDLActivity extends SDLActivity implements AssetPackStateUpda
             return;
         }
 
-        Log.v("python", "onActivityResult(" + requestCode + ", " + resultCode + ", " + resultData.toString() + ")");
+        Log.v("python", "onActivityResult(" + requestCode + ", " + resultCode + ", " + String.valueOf(resultData) + ")");
 
         mActivityResultRequestCode = requestCode;
         mActivityResultResultCode = resultCode;
