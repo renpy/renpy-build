@@ -1,10 +1,13 @@
+from renpybuild import prebuilt as prebuilt_python
 from renpybuild.context import Context
 from renpybuild.task import task, annotator
 
+import shutil
 import tomllib
 import hashlib
 from pathlib import Path
 
+# The versions the platforms that have not been moved to the prebuilt Python were built from.
 version = "3.12.8"
 win_version = "3.12.7"
 web_version = "3.12.8"
@@ -12,13 +15,87 @@ web_version = "3.12.8"
 
 @annotator
 def annotate(c: Context):
-    c.var("pythonver", "python3.12")
-    c.var("pycver", "312")
+    try:
+        prebuilt_python.require_migrated(c.platform)
+    except prebuilt_python.PrebuiltError as e:
+        raise SystemExit(str(e))
+
+    c.var("pythonver", prebuilt_python.PYTHON_VER)
+    c.var("pycver", prebuilt_python.PYC_VER)
 
     c.include("{{ install }}/include/{{ pythonver }}")
 
 
-@task(kind="arch", platforms="linux,mac,android,ios")
+def invalidate_python_dependents(c: Context, target: str):
+    """
+    Removes the completion markers of the tasks that were built against the previous Python of `target`, so
+    that they run again.
+    """
+
+    complete = c.path("{{ tmp }}/complete")
+
+    if not complete.is_dir():
+        return
+
+    for name in prebuilt_python.markers_to_invalidate(target, [i.name for i in complete.iterdir()]):
+        (complete / name).unlink()
+
+
+def install_files(directory: Path, files: dict[str, Path]):
+    """
+    Makes `directory` hold the Python distribution files in `files`, which maps the name to install each file
+    under to its source. Files left there by an earlier build's Python are removed; other files are kept.
+    """
+
+    directory.mkdir(parents=True, exist_ok=True)
+
+    for name in prebuilt_python.stale_files([i.name for i in directory.iterdir()], files):
+        (directory / name).unlink()
+
+    for name, source in files.items():
+        # Replace by rename, never by overwriting: a running Ren'Py may have the old file mapped.
+        partial = directory / (name + prebuilt_python.INSTALL_SUFFIX)
+        shutil.copy2(source, partial)
+        partial.replace(directory / name)
+
+
+@task(kind="arch", platforms="linux", always=True)
+def prebuilt(c: Context):
+    """
+    Unpacks the prebuilt Python for this target, and puts what Ren'Py builds against and ships in {{ install }}:
+    the headers in include/{{ pythonver }}, a libpython to link against in lib, and the files to ship beside
+    Ren'Py's own binaries (the shared libpython and the selected extension modules) in pydist.
+    """
+
+    target = f"{c.platform}-{c.arch}"
+    wanted = prebuilt_python.WANTED_EXTENSIONS[target]
+    unpacked = c.path("{{ tmp }}/prebuilt/" + target)
+
+    c.unpack_prebuilt(target, unpacked, wanted, on_change=lambda: invalidate_python_dependents(c, target))
+
+    python = unpacked / "python"
+    dynload = python / "lib" / c.expand("{{ pythonver }}") / "lib-dynload"
+    soname = c.expand("lib{{ pythonver }}.so.1.0")
+
+    try:
+        modules = prebuilt_python.select_extensions([i.name for i in dynload.iterdir()], wanted)
+    except prebuilt_python.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
+
+    files = {name: dynload / name for name in modules}
+    files[soname] = python / "lib" / soname
+
+    # These directories are rebuilt on every run, so they always match what is unpacked.
+    c.copytree(str(python / "include" / c.expand("{{ pythonver }}")), "{{ install }}/include/{{ pythonver }}")
+
+    c.rmtree("{{ install }}/pydist")
+    install_files(c.path("{{ install }}/pydist"), files)
+
+    c.run("install -d {{ install }}/lib")
+    c.run("ln -sfn ../pydist/{{ soname }} {{ install }}/lib/lib{{ pythonver }}.so", soname=soname)
+
+
+@task(kind="arch", platforms="mac,android,ios")
 def unpack(c: Context):
     c.clean()
 
@@ -39,7 +116,7 @@ def unpack_windows(c: Context):
     c.clone("{{ repo }}", "--branch mingw-v{{ version }}")
 
 
-@task(kind="arch", platforms="linux,mac,ios")
+@task(kind="arch", platforms="mac,ios")
 def patch_posix(c: Context):
     c.var("version", version)
 
@@ -114,7 +191,7 @@ def common_post(c: Context):
         c.copy("{{ host }}/lib/{{pythonver}}/{{ i }}", "{{ install }}/lib/{{pythonver}}/{{ i }}")
 
 
-@task(kind="arch", platforms="linux,mac")
+@task(kind="arch", platforms="mac")
 def build_posix(c: Context):
 
     common(c)
@@ -290,25 +367,37 @@ def get_uv_lock_requirements(lock_path: str | Path) -> list[str]:
     return [f"{name}=={version}" for name, version in sorted(found)]
 
 
-@task(kind="arch", platforms="all", always=True)
+@task(kind="host", platforms="all", always=True)
 def pip(c: Context):
+    """
+    Installs the pure-Python packages Ren'Py ships, as pinned by the engine's uv.lock, into {{ host }}/renpy-site.
+    That directory is separate from the host Python, which is replaced when its version changes.
+    """
 
     lock_path = c.path("{{renpy}}/uv.lock")
 
     with open(lock_path, "rb") as f:
         lock_hash = hashlib.sha256(f.read()).hexdigest()
 
-    hash_path = c.path("{{ build }}/uv.lock.hash")
+    hash_path = c.path("{{ host }}/renpy-site/uv.lock.hash")
 
     if hash_path.exists():
         with open(hash_path) as f:
             if f.read().strip() == lock_hash:
                 return
 
+    # pip does not remove what an earlier install into a --target directory left behind, so a package or module
+    # that uv.lock no longer calls for would stay, and ship. The tasks that add Ren'Py's own modules to this
+    # directory run after this one on every build.
+    # The hash goes first, so that an interrupted removal can't leave it beside a partial install.
+    hash_path.unlink(missing_ok=True)
+    c.rmtree("{{ host }}/renpy-site")
+
     c.var("requirements", " ".join(get_uv_lock_requirements(lock_path)))
 
-    c.run("{{ install }}/bin/hostpython3 -s -m ensurepip")
-    c.run("{{ install }}/bin/hostpython3 -s -m pip install --no-compile --upgrade {{ requirements }}")
+    c.run(
+        "{{ hostpython }} -s -m pip install --no-compile --upgrade --target {{ host }}/renpy-site {{ requirements }}"
+    )
 
     with open(hash_path, "w") as f:
         f.write(lock_hash)

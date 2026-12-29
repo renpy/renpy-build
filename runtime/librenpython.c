@@ -318,6 +318,15 @@ static void find_python_home(const char *path) {
     append_module_search_path(zip_path);
     free(zip_path);
 
+    /*
+     * The standard library's extension modules are separate files beside this
+     * library. sitecustomize adds this directory too, but it does not run
+     * under -S, and the modules have to be importable without it.
+     */
+    char *extension_path = format_runtime_path(path, "/lib/py3-" PLATFORM "-" ARCH);
+    append_module_search_path(extension_path);
+    free(extension_path);
+
     runtime.config.module_search_paths_set = 1;
 }
 

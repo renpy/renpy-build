@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import renpybuild.task
+from renpybuild import prebuilt
 from renpybuild.context import Context
 
 import tasks as tasks
@@ -175,6 +176,13 @@ def main():
     ap.add_argument("--experimental", action="store_true", default=False)
 
     ap.add_argument("--stop", default=None, help="Stop after this task.")
+
+    ap.add_argument(
+        "--web-async",
+        choices=prebuilt.WEB_ASYNC_MODES,
+        default=prebuilt.WEB_ASYNC_MODES[0],
+        help="How the web build yields to the browser: JSPI (default) or Asyncify.",
+    )
 
     ap.set_defaults(function=build)
 

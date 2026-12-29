@@ -4,8 +4,8 @@ from pathlib import Path
 import subprocess
 
 import jinja2
-import requests
 
+from collections.abc import Callable, Iterable
 from typing import Any, Literal, overload
 
 
@@ -170,7 +170,7 @@ class Context:
         self.var("install", install)
 
         # The path to a version of Python compiled for the host.
-        self.var("hostpython", "{{tmp}}/install.{{platform}}-{{arch}}/bin/hostpython3")
+        self.var("hostpython", "{{ host }}/bin/python3")
 
         # Final installation paths.
         if self.platform == "web":
@@ -465,28 +465,74 @@ class Context:
 
         self.run(command, flags=flags, src=src)
 
-    def download(self, url: str, fn: str):
+    def download(self, url: str, fn: str, sha256: str | None = None):
         """
-        Downloads `url` to tmp/tars/`fn`.
+        Downloads `url` to tmp/tars/`fn`, unless that file exists. If `sha256` is given, the file must have that
+        digest, whether it was just downloaded or was already there. Exits the build if the download fails or
+        the digest is wrong.
         """
+
+        from . import prebuilt
 
         url = self.expand(url)
         fn = self.expand(fn)
 
         dest = self.path("{{ tmp }}/tars") / fn
 
-        if os.path.exists(dest):
-            return
+        try:
+            prebuilt.fetch(url, dest, sha256)
+        except prebuilt.PrebuiltError as e:
+            raise SystemExit(f"{self.task_name}: {e}")
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
+    def unpack_prebuilt(
+        self,
+        target: str,
+        dest: str | Path,
+        wanted: Iterable[str] = (),
+        on_change: Callable[[], None] | None = None,
+    ) -> bool:
+        """
+        Makes sure the directory `dest` holds the unpacked prebuilt Python archive for `target`, a key of
+        prebuilt.ARCHIVES, downloading it if needed. `wanted` is the selection of extension modules the caller
+        will take from it; it is part of what makes the unpacked files current.
 
-        with requests.get(url, stream=True) as r:
-            r.raise_for_status()
-            with open(dest.with_suffix(".tmp"), "wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    f.write(chunk)
+        Returns True if the archive was unpacked, and False if `dest` was already current. `on_change`, if given,
+        is called after unpacking, to discard whatever was built from the previous contents. `dest` is deleted
+        before unpacking and its stamp file, `dest`/python-prebuilt.stamp, is written last, after `on_change`,
+        so an unpack that was interrupted anywhere is redone in full.
+        """
 
-        dest.with_suffix(".tmp").rename(dest)
+        from . import prebuilt
+
+        record = prebuilt.ARCHIVES[target]
+        destpath = self.path(str(dest))
+        stamp = destpath / "python-prebuilt.stamp"
+        wanted = list(wanted)
+
+        try:
+            prebuilt.check_versions(prebuilt.ARCHIVES.values())
+        except prebuilt.PrebuiltError as e:
+            raise SystemExit(f"{self.task_name}: {e}")
+
+        if not prebuilt.needs_unpack(prebuilt.read_stamp(stamp), record, wanted):
+            return False
+
+        self.download(record.url, record.filename, record.sha256)
+
+        stamp.unlink(missing_ok=True)
+
+        if destpath.exists():
+            shutil.rmtree(destpath)
+
+        destpath.mkdir(parents=True)
+
+        self.run("tar xaf {{ tmp }}/tars/{{ filename }} -C {{ destpath }}", filename=record.filename, destpath=destpath)
+
+        if on_change is not None:
+            on_change()
+
+        stamp.write_text(prebuilt.stamp_for(record, wanted))
+        return True
 
     def clone(
         self,

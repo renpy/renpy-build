@@ -1,0 +1,636 @@
+"""
+Decisions about the prebuilt Python distributions Ren'Py is built on.
+
+Ren'Py does not compile CPython for most platforms. It downloads python-build-standalone archives for Linux, Windows
+and macOS, and python.org packages for Android and iOS, and takes the shared libpython, the headers and a selection
+of extension modules from them. This module pins those archives and holds the logic that decides what to download,
+unpack, keep and delete. Everything here takes plain values and returns what to do, so that it can be tested without
+a network or a build tree; the tasks only wire these functions to the filesystem and the toolchain.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+import time
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+PYTHON_VERSION: str = "3.15.3"
+"""The Python version every platform runs."""
+
+PYTHON_VER: str = "python3.15"
+"""The name of the versioned library and include directories."""
+
+PYC_VER: str = "315"
+"""The version as it appears in cache tags and DLL names."""
+
+PBS_RELEASE: str = "20261215"
+"""The python-build-standalone release the desktop archives come from."""
+
+PBS_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download"
+PYTHON_ORG_URL: str = "https://www.python.org/ftp/python"
+
+DOWNLOAD_TIMEOUT: tuple[int, int] = (30, 120)
+"""Seconds to wait to connect, and for each read, when downloading."""
+
+DOWNLOAD_DEADLINE: int = 1800
+"""Seconds a single download may take in total, which bounds a server that keeps trickling data."""
+
+
+class PrebuiltError(Exception):
+    """Raised when a prebuilt archive, or what was unpacked from it, can't be used. The message is for the user."""
+
+
+@dataclass(frozen=True)
+class Archive:
+    """One pinned download."""
+
+    target: str
+    """The target the archive is for, such as "linux-x86_64", or "host", "ios" or "source"."""
+
+    url: str
+    """Where the archive is downloaded from."""
+
+    filename: str
+    """The file name under tmp/tars. It contains the version and release, so a new pin never reuses an old file."""
+
+    sha256: str
+    """The expected digest of the archive."""
+
+    python_version: str
+    """The Python version the archive contains."""
+
+
+def pbs(target: str, triple: str, sha256: str) -> Archive:
+    """Returns the record of the stripped python-build-standalone archive for `triple`."""
+
+    filename = f"cpython-{PYTHON_VERSION}+{PBS_RELEASE}-{triple}-install_only_stripped.tar.gz"
+    url = f"{PBS_URL}/{PBS_RELEASE}/{filename.replace('+', '%2B')}"
+    return Archive(target, url, filename, sha256, PYTHON_VERSION)
+
+
+def python_org(target: str, filename: str, sha256: str) -> Archive:
+    """Returns the record of a file in python.org's directory for this Python version."""
+
+    return Archive(target, f"{PYTHON_ORG_URL}/{PYTHON_VERSION}/{filename}", filename, sha256, PYTHON_VERSION)
+
+
+LINUX_X86_64_SHA256 = "8b24d2ebd7326059c68fabc9101526523421fc54b3a56e89e77b113111677da5"
+
+ARCHIVES: dict[str, Archive] = {
+    a.target: a
+    for a in [
+        # The host Python compiles .pyc files and runs pip. It is the same file as the Linux x86_64 target's.
+        pbs("host", "x86_64-unknown-linux-gnu", LINUX_X86_64_SHA256),
+        pbs("linux-x86_64", "x86_64-unknown-linux-gnu", LINUX_X86_64_SHA256),
+        pbs(
+            "linux-aarch64",
+            "aarch64-unknown-linux-gnu",
+            "f3cc37a6c2bc9e6e7b1dbae6c4b831a9c40721e06030b8421d0dc1669057e46d",
+        ),
+        pbs(
+            "windows-x86_64",
+            "x86_64-pc-windows-msvc",
+            "54093039080d089b12c3f769ce81cbe7f5b1508de1b228acd9f336d5d41d01ae",
+        ),
+        pbs("mac-x86_64", "x86_64-apple-darwin", "db6b7cd50c3ef04829f2d188d1ca78c4c3a5779f3dc9818229d83d08686ad198"),
+        pbs("mac-arm64", "aarch64-apple-darwin", "84b278fa787bc1df60ca98b94e717170ac663718e63e0babaa5777d152578646"),
+        python_org(
+            "android-arm64_v8a",
+            f"python-{PYTHON_VERSION}-aarch64-linux-android.tar.gz",
+            "d15c5fd798d5e159754a75ac7a20af3915a6204f2afa49fbc82b49eb367dbdeb",
+        ),
+        python_org(
+            "android-x86_64",
+            f"python-{PYTHON_VERSION}-x86_64-linux-android.tar.gz",
+            "afa3a725a5ac5855b266d2da4e81b83971dcd85a064c42c5409943c2827d3350",
+        ),
+        python_org(
+            "ios",
+            f"python-{PYTHON_VERSION}-iOS-XCframework.tar.gz",
+            "0b397be1701f9a82169a0105fb726ec094b42cf0c8e8e53a0a23eb459481278e",
+        ),
+        python_org(
+            "source",
+            f"Python-{PYTHON_VERSION}.tar.xz",
+            "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8",
+        ),
+    ]
+}
+
+
+def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) -> None:
+    """
+    Raises PrebuiltError unless every record is for `version`. The standard library is shared between platforms,
+    so one platform on a different Python version would run with the wrong one.
+    """
+
+    wrong = [f"{r.target} ({r.python_version})" for r in records if r.python_version != version]
+
+    if wrong:
+        raise PrebuiltError(f"These Python archives are not version {version}: {', '.join(sorted(wrong))}.")
+
+
+# Migration ####################################################################
+
+MIGRATED: frozenset[str] = frozenset({"linux"})
+"""The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
+
+MIGRATION_PHASES: dict[str, str] = {
+    "windows": "phase 3",
+    "mac": "phase 3",
+    "android": "phase 4",
+    "ios": "phase 5",
+    "web": "phase 6",
+}
+
+
+def require_migrated(platform: str, migrated: Iterable[str] = MIGRATED) -> None:
+    """
+    Raises PrebuiltError when `platform` has not been moved to Python 3.15 yet, so that a build never mixes two
+    Python versions. The "host" platform is always allowed.
+    """
+
+    if platform == "host" or platform in migrated:
+        return
+
+    phase = MIGRATION_PHASES.get(platform, "a later phase")
+    raise PrebuiltError(
+        f"The {platform} platform has not been moved to Python {PYTHON_VERSION} yet ({phase} of the prebuilt "
+        f"Python work). Build only: {', '.join(sorted(migrated))}."
+    )
+
+
+def builds_python_from_source(platform: str, arch: str) -> bool:
+    """
+    Returns True for the targets that have no prebuilt Python, where CPython and the libraries its extension
+    modules use (OpenSSL, xz, bzip2, libffi, zlib) are still compiled.
+    """
+
+    return platform == "web" or (platform == "android" and arch == "armeabi_v7a")
+
+
+def builds_library(library: str, platform: str, arch: str) -> bool:
+    """
+    Returns True if Ren'Py's build of `library` (one of "openssl", "xz", "bzip2", "libffi" and "zlib") is needed
+    for a target. Elsewhere it is either only used by Python, which is prebuilt, or supplied by the platform:
+    macOS, iOS and Android have a zlib, and macOS a libffi, for Ren'Py's own code to link against.
+    """
+
+    if library not in ("openssl", "xz", "bzip2", "libffi", "zlib"):
+        raise ValueError(f"Unknown library {library!r}.")
+
+    if builds_python_from_source(platform, arch):
+        return True
+
+    if library == "zlib":
+        return platform in ("linux", "windows")
+
+    if library == "libffi":
+        # pyobjus uses libffi, and iOS has none.
+        return platform == "ios"
+
+    return False
+
+
+# Downloading ##################################################################
+
+
+def hash_file(path: Path) -> str:
+    """Returns the sha256 digest of the file at `path`."""
+
+    digest = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def verify_file(path: Path, sha256: str) -> None:
+    """Raises PrebuiltError unless the file at `path` has the digest `sha256`."""
+
+    actual = hash_file(path)
+
+    if actual != sha256:
+        raise PrebuiltError(
+            f"{path} does not have the expected contents (sha256 {actual}, expected {sha256}). "
+            "Delete it to download it again, or replace it with the right file."
+        )
+
+
+def open_with_requests(url: str, timeout: tuple[int, int]) -> Iterator[bytes]:
+    """
+    Yields the body of `url` in chunks, each as soon as some data has arrived, so that the caller gets control at
+    least once per read timeout however slowly the server sends. Raises an OSError, which requests' and urllib3's
+    exceptions are, on any failure.
+    """
+
+    import requests
+    import urllib3.exceptions
+
+    with requests.get(url, stream=True, timeout=timeout) as r:
+        r.raise_for_status()
+
+        # iter_content() would block until a whole chunk had arrived, which a trickling server never completes.
+        # Reading the raw stream bypasses requests' translation of urllib3's errors, which are not OSErrors.
+        try:
+            while chunk := r.raw.read1(1024 * 1024, decode_content=True):
+                yield chunk
+        except urllib3.exceptions.HTTPError as e:
+            raise requests.exceptions.ConnectionError(e) from e
+
+
+def fetch(
+    url: str,
+    dest: Path,
+    sha256: str | None = None,
+    *,
+    open_url: Callable[[str, tuple[int, int]], Iterable[bytes]] = open_with_requests,
+    timeout: tuple[int, int] = DOWNLOAD_TIMEOUT,
+    deadline: float = DOWNLOAD_DEADLINE,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """
+    Makes sure `dest` holds the file at `url`.
+
+    A file that is already there is not downloaded again; it is checked against `sha256` (when given) and a wrong
+    one is reported, not replaced, since the user may have put it there. Otherwise the body is written to a
+    temporary file beside `dest`, checked, and only then renamed, so that `dest` never holds a partial or wrong
+    download. A download that fails, is rejected, stalls, or takes longer than `deadline` seconds in total raises
+    PrebuiltError and leaves no `dest`; nothing is retried.
+
+    `open_url` returns the body as an iterable of chunks and raises OSError on failure; tests replace it and
+    `clock`.
+    """
+
+    if dest.exists():
+        if sha256 is not None:
+            verify_file(dest, sha256)
+        return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".tmp")
+    start = clock()
+
+    def fail(reason: str) -> PrebuiltError:
+        partial.unlink(missing_ok=True)
+        return PrebuiltError(
+            f"Could not download {url}: {reason}. Run the build again to retry, or download the file yourself "
+            f"and save it as {dest}."
+        )
+
+    try:
+        with open(partial, "wb") as f:
+            for chunk in open_url(url, timeout):
+                f.write(chunk)
+
+                if clock() - start > deadline:
+                    raise fail(f"it took longer than {deadline:.0f} seconds")
+    except OSError as e:
+        raise fail(str(e) or type(e).__name__) from e
+
+    if sha256 is not None:
+        actual = hash_file(partial)
+
+        if actual != sha256:
+            raise fail(f"the download has sha256 {actual}, but {sha256} was expected")
+
+    partial.rename(dest)
+
+
+# Unpacking ####################################################################
+
+
+def stamp_for(record: Archive, wanted: Iterable[str] = ()) -> str:
+    """
+    Returns the text that identifies what was unpacked for `record`: the archive and the selection of extension
+    modules `wanted`. A change to either means the unpacked files are out of date.
+    """
+
+    selection = hashlib.sha256("\n".join(sorted(wanted)).encode()).hexdigest()
+    return f"{record.python_version}\n{record.filename}\n{record.sha256}\n{selection}\n"
+
+
+def needs_unpack(stamp_text: str | None, record: Archive, wanted: Iterable[str] = ()) -> bool:
+    """
+    Returns True when the files recorded by `stamp_text` (None when there is no stamp) are not the ones `record`
+    and `wanted` call for.
+    """
+
+    return stamp_text != stamp_for(record, wanted)
+
+
+def read_stamp(path: Path) -> str | None:
+    """Returns the text of the stamp file at `path`, or None when it doesn't exist."""
+
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+
+
+PYTHON_DEPENDENT_TASKS: frozenset[str] = frozenset({"build-pyobjus", "build_android_v7a-python3"})
+"""
+The tasks, as "<function>-<module>", that compile against Python's headers and only run once. They have to run
+again when the unpacked Python changes.
+"""
+
+
+def markers_to_invalidate(target: str, marker_names: Iterable[str]) -> list[str]:
+    """
+    Returns the names, among the completion markers `marker_names` of tmp/complete, of the Python-dependent tasks
+    built for `target` ("<platform>-<arch>"). Marker names have the form "<function>-<module>.<scope>".
+    """
+
+    rv = []
+
+    for name in marker_names:
+        task, _, scope = name.rpartition(".")
+
+        if scope == target and task in PYTHON_DEPENDENT_TASKS:
+            rv.append(name)
+
+    return sorted(rv)
+
+
+def swap_directory(new: Path, final: Path) -> None:
+    """
+    Replaces the directory `final` with the directory `new`, which must be beside it. The previous `final` is moved
+    aside first and deleted last, so `final` is either complete or, if this is interrupted between the two renames,
+    missing; it never holds a mix of old and new files.
+    """
+
+    old = final.with_name(final.name + ".old")
+
+    if old.exists():
+        shutil.rmtree(old)
+
+    if final.exists():
+        final.rename(old)
+
+    new.rename(final)
+
+    if old.exists():
+        shutil.rmtree(old)
+
+
+# Extension modules ############################################################
+
+COMMON_EXTENSIONS: frozenset[str] = frozenset({
+    "_bisect",
+    "_blake2",
+    "_bz2",
+    "_codecs_cn",
+    "_codecs_hk",
+    "_codecs_iso2022",
+    "_codecs_jp",
+    "_codecs_kr",
+    "_codecs_tw",
+    "_csv",
+    "_ctypes",
+    "_elementtree",
+    "_heapq",
+    "_hmac",
+    "_json",
+    "_lsprof",
+    "_lzma",
+    "_math_integer",
+    "_md5",
+    "_multibytecodec",
+    "_pickle",
+    "_queue",
+    "_random",
+    "_sha1",
+    "_sha2",
+    "_sha3",
+    "_socket",
+    "_statistics",
+    "_struct",
+    "_zoneinfo",
+    "array",
+    "binascii",
+    "cmath",
+    "math",
+    "mmap",
+    "pyexpat",
+    "select",
+    "unicodedata",
+    "zlib",
+})
+"""
+The standard library extension modules Ren'Py ships, where the platform's Python has them as separate files. This
+is the set Ren'Py built into its own Python, plus the ones Python 3.15's standard library needs.
+"""
+
+POSIX_EXTENSIONS: frozenset[str] = frozenset({
+    "_multiprocessing",
+    "_posixshmem",
+    "_posixsubprocess",
+    "fcntl",
+    "resource",
+    "termios",
+})
+
+WANTED_EXTENSIONS: dict[str, frozenset[str]] = {
+    # _ssl, _hashlib, _asyncio, _datetime, _contextvars, _opcode, _typing and pwd are built into libpython here.
+    "linux-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
+    "linux-aarch64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
+}
+"""The extension module files each target must provide. Modules built into that target's libpython aren't listed."""
+
+
+def extension_name(filename: str) -> str | None:
+    """
+    Returns the name of the extension module in the file named `filename`, such as "zlib" for
+    "zlib.cpython-315-x86_64-linux-gnu.so" or "zlib.pyd", or None if it isn't an extension module.
+    """
+
+    name, dot, rest = filename.partition(".")
+
+    if not dot or not name:
+        return None
+
+    if rest == "pyd" or re.fullmatch(r"cpython-\d+[a-z]*(-[\w-]+)?\.so", rest):
+        return name
+
+    return None
+
+
+def select_extensions(available: Iterable[str], wanted: Iterable[str]) -> list[str]:
+    """
+    Returns the file names in `available` that hold the extension modules named in `wanted`, sorted. Raises
+    PrebuiltError when a wanted module has no file, because a Python missing one would fail at run time.
+    """
+
+    by_name = {}
+
+    for filename in available:
+        name = extension_name(filename)
+
+        if name is not None:
+            by_name[name] = filename
+
+    wanted = set(wanted)
+    missing = wanted - set(by_name)
+
+    if missing:
+        raise PrebuiltError(f"The Python archive lacks these extension modules: {', '.join(sorted(missing))}.")
+
+    return sorted(by_name[name] for name in wanted)
+
+
+OWNED_PATTERNS: tuple[str, ...] = (
+    r".+\.cpython-\d+.*\.so",
+    r".+\.pyd",
+    r"libpymod_.+\.so",
+    r"libpython.*",
+    r"python\d+\.dll",
+    r"lib(crypto|ssl)(-.+\.dll|_python\.so)",
+    r"libffi-\d+\.dll",
+    r"vcruntime.*\.dll",
+)
+"""Patterns matching the names of the files from a Python distribution that are installed beside Ren'Py's own."""
+
+
+INSTALL_SUFFIX: str = ".new"
+"""Appended to a file's name while it is being installed, before it is renamed over the previous copy."""
+
+
+def stale_files(existing: Iterable[str], wanted: Iterable[str]) -> list[str]:
+    """
+    Returns the names in `existing`, the files of a directory Python's binaries are installed to, that came from a
+    Python distribution but are not in `wanted`, the names about to be installed. Those are left over from an
+    earlier build and would otherwise ship. So is such a file's "<name>.new" copy, which an interrupted install
+    leaves behind. Files that match none of OWNED_PATTERNS are never returned.
+    """
+
+    wanted = set(wanted)
+
+    def is_owned(name: str) -> bool:
+        return any(re.fullmatch(pattern, name) for pattern in OWNED_PATTERNS)
+
+    return sorted(
+        name
+        for name in existing
+        if (name not in wanted and is_owned(name))
+        or (name.endswith(INSTALL_SUFFIX) and is_owned(name.removesuffix(INSTALL_SUFFIX)))
+    )
+
+
+# Android ######################################################################
+
+ANDROID_MODULE_PREFIX: str = "libpymod_"
+"""
+The prefix of extension modules in an Android app's native library directory. Android only extracts files named
+lib*.so from an APK. runtime/sitecustomize.py has a copy of this, since it can't import this module.
+"""
+
+
+def android_lib_name(module: str) -> str:
+    """Returns the file name the extension module `module` is installed under on Android."""
+
+    return f"{ANDROID_MODULE_PREFIX}{module}.so"
+
+
+def android_module_name(filename: str) -> str | None:
+    """Returns the extension module the Android library `filename` holds, or None if it isn't one."""
+
+    if filename.startswith(ANDROID_MODULE_PREFIX) and filename.endswith(".so"):
+        return filename[len(ANDROID_MODULE_PREFIX) : -len(".so")] or None
+
+    return None
+
+
+def check_load_alignment(readelf_output: str, minimum: int, name: str) -> None:
+    """
+    Raises PrebuiltError unless every LOAD segment in `readelf_output`, the output of `llvm-readelf -lW` for the
+    library `name`, is aligned to at least `minimum` bytes, or if it lists no LOAD segment. Android devices with
+    16 KB pages can't load a library with smaller alignment.
+    """
+
+    alignments = [int(m.group(1), 16) for m in re.finditer(r"^\s*LOAD\s.*\s(0x[0-9a-fA-F]+)\s*$", readelf_output, re.M)]
+
+    if not alignments:
+        raise PrebuiltError(f"Could not find the LOAD segments of {name}.")
+
+    if min(alignments) < minimum:
+        raise PrebuiltError(f"{name} has segments aligned to {min(alignments)} bytes, but {minimum} is required.")
+
+
+# macOS ########################################################################
+
+
+def pair_for_lipo(x86_files: Iterable[str], arm_files: Iterable[str]) -> list[str]:
+    """
+    Returns the sorted file names to merge into universal binaries, given the names in the two macOS slices. Raises
+    PrebuiltError when the slices don't hold the same files, since the result would lack an architecture.
+    """
+
+    x86 = set(x86_files)
+    arm = set(arm_files)
+
+    if x86 != arm:
+        raise PrebuiltError(
+            f"The macOS slices differ: only in x86_64: {sorted(x86 - arm)}; only in arm64: {sorted(arm - x86)}."
+        )
+
+    return sorted(x86)
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """Returns a dotted version such as "10.15" as a tuple of integers."""
+
+    return tuple(int(i) for i in text.split("."))
+
+
+def check_min_os(otool_output: str, limit: str, name: str) -> None:
+    """
+    Raises PrebuiltError when `otool_output`, the output of `llvm-otool -l` for the Mach-O file `name`, gives a
+    minimum OS version above `limit` in any architecture, or gives none. Such a binary would not load on the oldest
+    system Ren'Py supports.
+    """
+
+    # The field holding the minimum OS depends on the load command. Other commands have "version" fields too,
+    # such as the version of the tool that built the file.
+    fields = {"LC_BUILD_VERSION": "minos"}
+    versions = []
+    field = None
+
+    for line in otool_output.splitlines():
+        words = line.split()
+
+        if len(words) != 2:
+            continue
+
+        if words[0] == "cmd":
+            field = "version" if words[1].startswith("LC_VERSION_MIN_") else fields.get(words[1])
+        elif words[0] == field and re.fullmatch(r"\d+(\.\d+)+", words[1]):
+            versions.append(words[1])
+
+    if not versions:
+        raise PrebuiltError(f"Could not find the minimum OS version of {name}.")
+
+    worst = max(versions, key=parse_version)
+
+    if parse_version(worst) > parse_version(limit):
+        raise PrebuiltError(f"{name} needs OS version {worst}, but Ren'Py supports {limit}.")
+
+
+# Web ##########################################################################
+
+WEB_ASYNC_MODES: tuple[str, ...] = ("jspi", "asyncify")
+"""The ways the web runtime can yield to the browser. The first is the default."""
+
+
+def check_web_async(mode: str) -> str:
+    """Returns `mode` if it is a way the web runtime can yield to the browser, and raises PrebuiltError if not."""
+
+    if mode not in WEB_ASYNC_MODES:
+        raise PrebuiltError(f"Unknown --web-async mode {mode!r}. Use one of: {', '.join(WEB_ASYNC_MODES)}.")
+
+    return mode

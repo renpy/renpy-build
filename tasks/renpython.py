@@ -1,6 +1,8 @@
 from renpybuild.context import Context
 from renpybuild.task import task
 
+from .python3 import install_files
+
 
 @task(kind="arch", always=True)
 def clean(c: Context):
@@ -43,12 +45,17 @@ def build_android(c: Context):
 @task(kind="arch", always=True, platforms="linux")
 def link_linux(c: Context):
 
+    # -z defs makes a symbol that nothing linked here provides an error. Python and the libraries its modules
+    # use are no longer linked statically, so a library that still expects one of them would otherwise only fail
+    # when the missing function is first called.
     c.run("""
     {{ CXX }} {{ LDFLAGS }}
     -shared
     -static-libstdc++
     -Wl,-Bsymbolic
+    -Wl,-z,defs
     -Wl,--version-script={{ runtime }}/librenpython.map
+    -Wl,-rpath -Wl,$ORIGIN
 
     -o librenpython.so
     librenpython.o
@@ -80,13 +87,7 @@ def link_linux(c: Context):
     -lbrotlidec
     -lbrotlicommon
     -lfreetype
-    -lffi
     -ldl
-    -lssl
-    -lcrypto
-    -llzma
-    -lbz2
-    -lutil
     -lz
     -lpthread
     -lm
@@ -113,7 +114,10 @@ def link_linux(c: Context):
     if not c.args.nostrip:
         c.run("""{{ STRIP }} --strip-unneeded librenpython.so python renpy""")
 
-    c.run("""install -d {{ dlpa }}""")
+    # The shared libpython and the extension modules, which are already stripped.
+    pydist = c.path("{{ install }}/pydist")
+    install_files(c.path("{{ dlpa }}"), {i.name: i for i in pydist.iterdir()})
+
     c.run("""install librenpython.so {{ dlpa }}""")
     c.run("""install python {{ dlpa }}/python""")
     c.run("""install python {{ dlpa }}/pythonw""")

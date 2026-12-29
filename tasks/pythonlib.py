@@ -1,6 +1,8 @@
+from renpybuild import prebuilt
 from renpybuild.context import Context
 from renpybuild.task import task
 
+from pathlib import Path
 import shutil
 import re
 
@@ -20,16 +22,27 @@ logging/
 multiprocessing/
 zoneinfo/
 xml/
+compression/
 
 abc
+annotationlib
+_ast_unparse
+_pydatetime
+profiling/__init__
+profiling/tracing/
+_android_support
+_apple_support
+_colorize
+_ios_support
+_opcode_metadata
+_py_warnings
+_pylong
 argparse
 ast
 base64
 bisect
 bz2
 calendar
-cgi
-chunk
 cmd
 code
 codecs
@@ -38,7 +51,6 @@ _collections_abc
 colorsys
 _compat_pickle
 compileall
-_compression
 configparser
 contextlib
 contextvars
@@ -71,7 +83,6 @@ hashlib
 heapq
 hmac
 imaplib
-imghdr
 inspect
 io
 ipaddress
@@ -91,11 +102,10 @@ operator
 optparse
 os
 _osx_support
-pathlib
+pathlib/
 pdb
 pickle
 pickletools
-pipes
 pkgutil
 platform
 plistlib
@@ -129,18 +139,14 @@ _sitebuiltins
 site
 socket
 socketserver
-sre_compile
-sre_constants
-sre_parse
 ssl
 stat
 statistics
-string
+string/
 stringprep
 _strptime
 struct
 subprocess
-sunau
 symtable
 tabnanny
 tarfile
@@ -158,7 +164,6 @@ tracemalloc
 tty
 types
 typing
-uu
 uuid
 warnings
 wave
@@ -205,27 +210,16 @@ truststore/
 """
 
 
-@task(kind="platform", platforms="all", always=True)
-def python3(c: Context):
-    # Remove stdlib packages which include non-compilable code.
-    c.rmtree("{{ install }}/lib/{{ pythonver }}/test")
-    c.rmtree("{{ install }}/lib/{{ pythonver }}/lib2to3")
+def build_stdlib(c: Context, search: list[Path], dist: Path, strict: bool):
+    """
+    Fills the directory `dist` with the .pyc files of the modules PY3_MODULES allows, taken from the directories
+    in `search`, and with Ren'Py's sitecustomize and sysconfig modules and certifi's certificates. `dist` must be
+    empty. If `strict`, a rule that matches no module is an error, since it means a module Ren'Py expects to
+    ship was not found.
+    """
 
-    # The list of rules.
     rules = set(PY3_MODULES.split())
     used_rules = set()
-
-    search = [
-        c.path("{{ install }}/lib/{{ pythonver }}"),
-        c.path("{{ install }}/lib/{{ pythonver }}/site-packages"),
-        c.path("{{ pytmp }}/pyjnius"),
-        c.path("{{ pytmp }}/pyobjus"),
-        c.path("{{ pytmp }}/steam"),
-        c.path("{{ source }}/brotli"),
-    ]
-
-    dist = c.path("{{ distlib }}/{{ pythonver }}")
-    c.clean("{{ distlib }}/{{ pythonver }}")
 
     for base in search:
         c.compile(base)
@@ -255,31 +249,85 @@ def python3(c: Context):
     if not c.path("{{host}}/steam/sdk").exists():
         used_rules.add("steamapi")
 
-    if rules - used_rules:
-        if c.platform != "web":
-            raise Exception(f"Unused rules: {rules - used_rules}")
+    if strict and (rules - used_rules):
+        raise Exception(f"Unused rules: {rules - used_rules}")
 
-    c.copy("{{ runtime }}/sitecustomize.py", "{{ distlib }}/{{ pythonver }}/sitecustomize.py")
+    c.var("stdlib_dist", dist)
+
+    c.copy("{{ runtime }}/sitecustomize.py", "{{ stdlib_dist }}/sitecustomize.py")
 
     import socket
 
-    with open(c.path("{{ distlib }}/{{ pythonver }}/sitecustomize.py"), "a") as f:
+    with open(dist / "sitecustomize.py", "a") as f:
         f.write("\n")
         f.write("import site\n")
         if socket.gethostname() == "eileen":
             f.write("site.renpy_build_official = True\n")
 
-    c.compile("{{ distlib }}/{{ pythonver }}/sitecustomize.py")
-    c.unlink("{{ distlib }}/{{ pythonver }}/sitecustomize.py")
+    c.compile("{{ stdlib_dist }}/sitecustomize.py")
+    c.unlink("{{ stdlib_dist }}/sitecustomize.py")
 
-    c.copy("{{ runtime }}/sysconfig.py", "{{ distlib }}/{{ pythonver }}/sysconfig.py")
-    c.compile("{{ distlib }}/{{ pythonver }}/sysconfig.py")
-    c.unlink("{{ distlib }}/{{ pythonver }}/sysconfig.py")
+    c.copy("{{ runtime }}/sysconfig.py", "{{ stdlib_dist }}/sysconfig.py")
+    c.compile("{{ stdlib_dist }}/sysconfig.py")
+    c.unlink("{{ stdlib_dist }}/sysconfig.py")
 
-    c.run("mkdir -p {{ distlib }}/{{ pythonver }}/lib-dynload")
-    with open(c.path("{{ distlib }}/{{ pythonver }}/lib-dynload/empty.txt"), "w") as f:
+
+@task(kind="host", always=True)
+def python3(c: Context):
+    """
+    Builds the one copy of the Python standard library, and of the pure-Python packages Ren'Py ships, that every
+    platform except web uses. It comes from the host Python, which has the same version as each target's.
+
+    The new copy is built beside the old one and swapped in at the end, so an interrupted build never leaves a
+    partial library in place.
+    """
+
+    search = [
+        c.path("{{ tmp }}/prebuilt/host/python/lib/{{ pythonver }}"),
+        c.path("{{ host }}/renpy-site"),
+        c.path("{{ pytmp }}/pyjnius"),
+        c.path("{{ pytmp }}/pyobjus"),
+        c.path("{{ pytmp }}/steam"),
+        c.path("{{ source }}/brotli"),
+    ]
+
+    final = c.path("{{ distlib }}/{{ pythonver }}")
+    new = final.with_name(final.name + ".new")
+
+    c.rmtree(str(final.with_name(final.name + ".old")))
+    c.clean(str(new))
+
+    build_stdlib(c, search, new, strict=True)
+
+    c.copy("{{ host }}/renpy-site/certifi/cacert.pem", str(new / "certifi" / "cacert.pem"))
+
+    prebuilt.swap_directory(new, final)
+
+
+@task(kind="platform", platforms="web", always=True)
+def python3_web(c: Context):
+    """
+    Builds the standard library for web, from the Python compiled for it. It goes into the web runtime's data
+    file, not into the shared copy.
+    """
+
+    # Remove stdlib packages which include non-compilable code.
+    c.rmtree("{{ install }}/lib/{{ pythonver }}/test")
+    c.rmtree("{{ install }}/lib/{{ pythonver }}/lib2to3")
+
+    search = [
+        c.path("{{ install }}/lib/{{ pythonver }}"),
+        c.path("{{ host }}/renpy-site"),
+        c.path("{{ source }}/brotli"),
+    ]
+
+    dist = c.path("{{ distlib }}/{{ pythonver }}")
+    c.clean("{{ distlib }}/{{ pythonver }}")
+
+    build_stdlib(c, search, dist, strict=False)
+
+    (dist / "lib-dynload").mkdir()
+    with open(dist / "lib-dynload" / "empty.txt", "w") as f:
         f.write("lib-dynload needs to exist to stop an exec_prefix error.\n")
 
-    c.run(
-        "cp {{ install }}/lib/{{ pythonver }}/site-packages/certifi/cacert.pem {{ distlib }}/{{ pythonver }}/certifi/cacert.pem"
-    )
+    c.copy("{{ host }}/renpy-site/certifi/cacert.pem", str(dist / "certifi" / "cacert.pem"))

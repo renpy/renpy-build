@@ -140,8 +140,9 @@ unpacked sources, dependency installation directories, and the generated
 ``renpy/tmp/gen``, ``renpy/web``, ``renpy/renios``, and ``renpy/rapt``
 directories. Cross-toolchain installation directories are not removed.
 
-Run the cleanup regression tests with ``python -m unittest discover -s tests``
-using a Python environment with the build system's dependencies installed.
+Run the build system's tests with
+``uv --project renpy run python -m unittest discover -s tests``, after a build
+has unpacked the sources that the iOS project tests import.
 
 Updating
 ---------

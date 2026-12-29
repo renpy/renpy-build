@@ -26,6 +26,10 @@ def build(c: Context):
     c.var("version", version)
     c.chdir("freetype-{{version}}")
 
-    c.run("""{{configure}} {{ cross_config }} --disable-shared --prefix="{{ install }}" --with-harfbuzz=no""")
+    # bzip2 is not built for most targets. It is only used for bzip2-compressed bitmap fonts.
+    c.run(
+        """{{configure}} {{ cross_config }} --disable-shared --prefix="{{ install }}" --with-harfbuzz=no
+        --with-bzip2=no"""
+    )
     c.run("""{{ make }}""")
     c.run("""make install""")

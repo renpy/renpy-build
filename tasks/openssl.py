@@ -1,3 +1,4 @@
+from renpybuild import prebuilt
 from renpybuild.context import Context
 from renpybuild.task import task
 
@@ -6,6 +7,9 @@ version = "3.3.2"
 
 @task()
 def unpack(c: Context):
+    if not prebuilt.builds_library("openssl", c.platform, c.arch):
+        return
+
     c.clean()
 
     c.var("version", version)
@@ -14,6 +18,9 @@ def unpack(c: Context):
 
 @task()
 def build(c: Context):
+    if not prebuilt.builds_library("openssl", c.platform, c.arch):
+        return
+
     c.var("version", version)
     c.chdir("openssl-{{version}}")
 

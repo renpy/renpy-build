@@ -71,8 +71,8 @@ def copy(c: Context):
     c.rmtree("{{ rapt }}/prototype/app/build/")
 
 
-@task(kind="platform", always=True)
+@task(kind="host", always=True)
 def android_module(c: Context):
-    c.run("""install -d {{ install }}/lib/{{ pythonver }}/site-packages/android""")
-    c.run("""install {{ renpy }}/runtime/android/__init__.py {{ install }}/lib/{{ pythonver }}/site-packages/android""")
-    c.run("""install {{ renpy }}/runtime/android/apk.py {{ install }}/lib/{{ pythonver }}/site-packages/android""")
+    c.run("""install -d {{ host }}/renpy-site/android""")
+    c.run("""install {{ renpy }}/runtime/android/__init__.py {{ host }}/renpy-site/android""")
+    c.run("""install {{ renpy }}/runtime/android/apk.py {{ host }}/renpy-site/android""")

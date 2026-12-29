@@ -1,0 +1,782 @@
+"""Tests of the decisions about prebuilt Python archives, run without a remote service or a build tree."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import http.server
+import os
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from unittest.mock import patch
+
+import urllib3.exceptions
+
+from renpybuild import prebuilt
+from renpybuild.context import Context
+from renpybuild.prebuilt import PrebuiltError
+from tasks.python3 import install_files
+
+BODY = b"the archive " * 1000
+BODY_SHA256 = hashlib.sha256(BODY).hexdigest()
+OTHER_SHA256 = hashlib.sha256(b"something else").hexdigest()
+
+RECORD = prebuilt.Archive("linux-x86_64", "https://example.invalid/a.tar.gz", "a-1.tar.gz", BODY_SHA256, "3.15.3")
+
+
+def serve(*chunks: bytes) -> Callable[[str, tuple[int, int]], Iterator[bytes]]:
+    """Returns a stand-in for the network that replies with `chunks`."""
+
+    def open_url(url: str, timeout: tuple[int, int]) -> Iterator[bytes]:
+        yield from chunks
+
+    return open_url
+
+
+def refuse(url: str, timeout: tuple[int, int]) -> Iterator[bytes]:
+    """A stand-in for the network that must not be reached."""
+
+    raise AssertionError("The network was used.")
+
+
+class DirectoryTestCase(unittest.TestCase):
+    """Gives each test an empty scratch directory."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.dest = self.directory / "tars" / "a-1.tar.gz"
+
+    def list_files(self) -> list[str]:
+        """Returns the files under the scratch directory, as sorted relative paths."""
+
+        return sorted(str(i.relative_to(self.directory)) for i in self.directory.rglob("*") if i.is_file())
+
+
+class FetchTests(DirectoryTestCase):
+    """Downloading: what ends up in the cache, and what each failure leaves behind."""
+
+    def test_download_is_stored_once_verified(self) -> None:
+        prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=serve(BODY[:100], BODY[100:]))
+
+        self.assertEqual(self.dest.read_bytes(), BODY)
+        self.assertEqual(self.list_files(), ["tars/a-1.tar.gz"])
+
+    def test_wrong_content_is_rejected_and_not_kept(self) -> None:
+        """A truncated or tampered download must not become the cached file, nor leave its partial file."""
+
+        with self.assertRaisesRegex(PrebuiltError, BODY_SHA256):
+            prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=serve(BODY[:-1]))
+
+        self.assertEqual(self.list_files(), [])
+
+    def test_matching_cached_file_is_not_downloaded_again(self) -> None:
+        self.dest.parent.mkdir()
+        self.dest.write_bytes(BODY)
+
+        prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=refuse)
+
+        self.assertEqual(self.dest.read_bytes(), BODY)
+
+    def test_wrong_cached_file_is_reported_and_left_alone(self) -> None:
+        """A cached file may be one the user placed, so a wrong one stops the build but is neither replaced nor deleted."""
+
+        self.dest.parent.mkdir()
+        self.dest.write_bytes(b"stale")
+
+        with self.assertRaisesRegex(PrebuiltError, str(self.dest)):
+            prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=refuse)
+
+        self.assertEqual(self.dest.read_bytes(), b"stale")
+
+    def test_error_reply_names_the_url_and_the_manual_path(self) -> None:
+        """Covers HTTP errors, refused connections and timeouts, all of which requests raises as OSError."""
+
+        def open_url(url: str, timeout: tuple[int, int]) -> Iterator[bytes]:
+            raise TimeoutError("read timed out")
+            yield b""  # Makes this a generator, like the real function.
+
+        with self.assertRaises(PrebuiltError) as caught:
+            prebuilt.fetch("https://example.invalid/a", self.dest, BODY_SHA256, open_url=open_url)
+
+        message = str(caught.exception)
+        self.assertIn("https://example.invalid/a", message)
+        self.assertIn("read timed out", message)
+        self.assertIn(str(self.dest), message)
+        self.assertEqual(self.list_files(), [])
+
+    def test_connection_lost_midway_leaves_nothing(self) -> None:
+        def open_url(url: str, timeout: tuple[int, int]) -> Iterator[bytes]:
+            yield BODY[:100]
+            raise ConnectionError("reset")
+
+        with self.assertRaisesRegex(PrebuiltError, "reset"):
+            prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=open_url)
+
+        self.assertEqual(self.list_files(), [])
+
+    def test_trickling_download_stops_at_the_deadline(self) -> None:
+        """Each read arrives in time, but the whole download takes too long; the clock advances 10 s per call."""
+
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 10.0
+            return now[0]
+
+        with self.assertRaisesRegex(PrebuiltError, "longer than 25 seconds"):
+            prebuilt.fetch("u", self.dest, None, open_url=serve(b"a", b"b", b"c", b"d"), deadline=25, clock=clock)
+
+        self.assertEqual(self.list_files(), [])
+
+    def test_download_within_the_deadline_succeeds(self) -> None:
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 10.0
+            return now[0]
+
+        prebuilt.fetch("u", self.dest, None, open_url=serve(b"a", b"b"), deadline=25, clock=clock)
+
+        self.assertEqual(self.dest.read_bytes(), b"ab")
+
+    def test_interrupted_download_is_overwritten_by_the_next(self) -> None:
+        """An interrupted run leaves only the partial file, which the next run must not append to or trust."""
+
+        self.dest.parent.mkdir()
+        self.dest.with_name("a-1.tar.gz.tmp").write_bytes(b"left over from a killed build")
+
+        prebuilt.fetch("u", self.dest, BODY_SHA256, open_url=serve(BODY))
+
+        self.assertEqual(self.dest.read_bytes(), BODY)
+        self.assertEqual(self.list_files(), ["tars/a-1.tar.gz"])
+
+
+class SlowHandler(http.server.BaseHTTPRequestHandler):
+    """
+    Serves BODY at /ok and 404 elsewhere. At /slow it promises BODY but sends a byte every 20 ms for three seconds
+    and then closes the connection, so a download that waits for it fails instead of hanging the tests. At /stall
+    it sends the headers and one byte at once, then nothing for two seconds.
+    """
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        if self.path not in ("/ok", "/slow", "/stall"):
+            self.send_error(404)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+
+        if self.path == "/ok":
+            self.wfile.write(BODY)
+            return
+
+        if self.path == "/stall":
+            self.wfile.write(BODY[:1])
+            self.wfile.flush()
+            time.sleep(2)
+            return
+
+        try:
+            for i in range(150):
+                self.wfile.write(BODY[i : i + 1])
+                self.wfile.flush()
+                time.sleep(0.02)
+        except OSError:
+            # The client gave up, which is what the test expects.
+            pass
+
+
+class RealDownloadTests(DirectoryTestCase):
+    """
+    The real downloader, open_with_requests, against a server on the loopback interface. The other download tests
+    replace it, so they can't show how it reads a body or which errors it raises.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        # requests would otherwise send these requests to a proxy named in the environment.
+        environment = patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        self.server.daemon_threads = True
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def test_body_is_downloaded(self) -> None:
+        prebuilt.fetch(self.url + "/ok", self.dest, BODY_SHA256)
+
+        self.assertEqual(self.dest.read_bytes(), BODY)
+
+    def test_http_error_is_reported(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "404 Client Error"):
+            prebuilt.fetch(self.url + "/missing", self.dest, BODY_SHA256)
+
+        self.assertEqual(self.list_files(), [])
+
+    def test_trickling_server_is_stopped_by_the_deadline(self) -> None:
+        """
+        The server sends a byte every 20 ms, always inside the read timeout. The download has to stop at its
+        half-second deadline, not wait for a full chunk or for the server to close the connection.
+        """
+
+        started = time.monotonic()
+
+        with self.assertRaisesRegex(PrebuiltError, "longer than"):
+            prebuilt.fetch(self.url + "/slow", self.dest, BODY_SHA256, deadline=0.5)
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(self.list_files(), [])
+
+    def test_stalled_server_is_reported(self) -> None:
+        """
+        A read timeout while the body is being read comes from urllib3, below requests, and still has to end as a
+        PrebuiltError. The headers arrive at once and the 0.3 s timeout is generous, so that the timeout happens
+        in the body even on a loaded machine; the error's chain of causes shows that it did.
+        """
+
+        with self.assertRaisesRegex(PrebuiltError, "timed out") as caught:
+            prebuilt.fetch(self.url + "/stall", self.dest, BODY_SHA256, timeout=(5, 0.3))
+
+        causes = []
+        cause = caught.exception.__cause__
+
+        while cause is not None:
+            causes.append(type(cause))
+            cause = cause.__cause__
+
+        self.assertIn(urllib3.exceptions.ReadTimeoutError, causes)
+        self.assertEqual(self.list_files(), [])
+
+
+class StampTests(unittest.TestCase):
+    """Deciding whether what was unpacked is still what the build calls for."""
+
+    def test_current_stamp_needs_no_unpack(self) -> None:
+        stamp = prebuilt.stamp_for(RECORD, ["zlib", "math"])
+
+        self.assertFalse(prebuilt.needs_unpack(stamp, RECORD, ["math", "zlib"]))
+
+    def test_missing_stamp_needs_unpack(self) -> None:
+        self.assertTrue(prebuilt.needs_unpack(None, RECORD, ["zlib"]))
+
+    def test_each_change_needs_unpack(self) -> None:
+        stamp = prebuilt.stamp_for(RECORD, ["zlib"])
+
+        changes = {
+            "digest": (dataclasses.replace(RECORD, sha256=OTHER_SHA256), ["zlib"]),
+            "file": (dataclasses.replace(RECORD, filename="a-2.tar.gz"), ["zlib"]),
+            "version": (dataclasses.replace(RECORD, python_version="3.15.4"), ["zlib"]),
+            "selection": (RECORD, ["zlib", "math"]),
+        }
+
+        for name, (record, wanted) in changes.items():
+            with self.subTest(name):
+                self.assertTrue(prebuilt.needs_unpack(stamp, record, wanted))
+
+    def test_read_stamp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stamp"
+            self.assertIsNone(prebuilt.read_stamp(path))
+
+            path.write_text("text\n")
+            self.assertEqual(prebuilt.read_stamp(path), "text\n")
+
+
+class VersionTests(unittest.TestCase):
+    """All platforms share one standard library, so all archives must be one version."""
+
+    def test_pinned_archives_agree(self) -> None:
+        prebuilt.check_versions(prebuilt.ARCHIVES.values())
+
+    def test_mismatch_names_the_target(self) -> None:
+        odd = dataclasses.replace(RECORD, target="mac-arm64", python_version="3.15.2")
+
+        with self.assertRaisesRegex(PrebuiltError, r"mac-arm64 \(3\.15\.2\)"):
+            prebuilt.check_versions([RECORD, odd], "3.15.3")
+
+    def test_pinned_file_names_carry_the_version(self) -> None:
+        """A new pin must get a new cache file name, or the old cached file would be reported as wrong."""
+
+        for record in prebuilt.ARCHIVES.values():
+            with self.subTest(record.target):
+                self.assertIn(record.python_version, record.filename)
+
+
+class MigrationTests(unittest.TestCase):
+    """Which platforms may be built, and which libraries are still compiled for a target."""
+
+    def test_migrated_and_host_platforms_pass(self) -> None:
+        prebuilt.require_migrated("linux", {"linux"})
+        prebuilt.require_migrated("host", {"linux"})
+
+    def test_other_platform_is_refused_with_its_phase(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "android.*phase 4"):
+            prebuilt.require_migrated("android", {"linux"})
+
+    def test_libraries_built_per_target(self) -> None:
+        cases = [
+            ("zlib", "linux", "x86_64", True),
+            ("zlib", "windows", "x86_64", True),
+            ("zlib", "mac", "arm64", False),
+            ("zlib", "android", "arm64_v8a", False),
+            ("openssl", "linux", "x86_64", False),
+            ("openssl", "android", "armeabi_v7a", True),
+            ("openssl", "android", "x86_64", False),
+            ("bzip2", "web", "wasm", True),
+            ("xz", "windows", "x86_64", False),
+            ("libffi", "ios", "arm64", True),
+            ("libffi", "mac", "x86_64", False),
+            ("libffi", "android", "armeabi_v7a", True),
+        ]
+
+        for library, platform, arch, expected in cases:
+            with self.subTest(f"{library} {platform}-{arch}"):
+                self.assertEqual(prebuilt.builds_library(library, platform, arch), expected)
+
+    def test_unknown_library_is_an_error(self) -> None:
+        with self.assertRaises(ValueError):
+            prebuilt.builds_library("zlibb", "linux", "x86_64")
+
+
+class InvalidationTests(DirectoryTestCase):
+    """What a changed Python makes out of date."""
+
+    def test_only_python_dependent_tasks_of_the_target(self) -> None:
+        markers = [
+            "build-pyobjus.mac-arm64",
+            "build-pyobjus.mac-x86_64",
+            "build-zlib.mac-arm64",
+            "build_android_v7a-python3.android-armeabi_v7a",
+            "unpack-pyobjus.mac-arm64",
+        ]
+
+        self.assertEqual(prebuilt.markers_to_invalidate("mac-arm64", markers), ["build-pyobjus.mac-arm64"])
+        self.assertEqual(
+            prebuilt.markers_to_invalidate("android-armeabi_v7a", markers),
+            ["build_android_v7a-python3.android-armeabi_v7a"],
+        )
+        self.assertEqual(prebuilt.markers_to_invalidate("linux-x86_64", markers), [])
+
+    def test_swap_replaces_the_whole_directory(self) -> None:
+        """No file of the old directory may survive, and the leftover of an earlier interrupted swap is cleared."""
+
+        final = self.directory / "python3.15"
+        new = self.directory / "python3.15.new"
+        old = self.directory / "python3.15.old"
+
+        for directory, name in [(final, "removed.pyc"), (new, "added.pyc"), (old, "ancient.pyc")]:
+            directory.mkdir()
+            (directory / name).write_text(name)
+
+        prebuilt.swap_directory(new, final)
+
+        self.assertEqual(self.list_files(), ["python3.15/added.pyc"])
+        self.assertFalse(new.exists() or old.exists())
+
+    def test_swap_creates_a_missing_directory(self) -> None:
+        """After a crash between the two renames there is no final directory; the next build must recreate it."""
+
+        new = self.directory / "python3.15.new"
+        new.mkdir()
+        (new / "added.pyc").write_text("")
+
+        prebuilt.swap_directory(new, self.directory / "python3.15")
+
+        self.assertEqual(self.list_files(), ["python3.15/added.pyc"])
+
+
+class UnpackTests(DirectoryTestCase):
+    """Context.unpack_prebuilt, driven in a scratch build tree with a small local archive and no network."""
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        # Context honors RENPY_BUILD_TMP; without this, a developer's setting would move the build tree out of
+        # the scratch directory.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("RENPY_BUILD_TMP", None)
+
+        self.context = Context("linux", "x86_64", self.directory, argparse.Namespace())
+        self.context.set_names("arch", "prebuilt", "python3")
+        self.unpacked = self.directory / "tmp" / "prebuilt" / "linux-x86_64"
+        self.changes = 0
+
+        self.pin("a-1.tar.gz", {"python/lib/one.so": "1", "python/include/Python.h": "h"})
+
+    def pin(self, filename: str, members: dict[str, str], sha256: str | None = None) -> None:
+        """Writes an archive holding `members` to the download cache and makes it the pinned linux-x86_64 one."""
+
+        source = self.directory / "source" / filename
+        archive = self.directory / "tmp" / "tars" / filename
+        archive.parent.mkdir(parents=True, exist_ok=True)
+
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, text in members.items():
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                tar.add(path, name)
+
+        record = prebuilt.Archive(
+            "linux-x86_64",
+            "https://example.invalid/" + filename,
+            filename,
+            sha256 or prebuilt.hash_file(archive),
+            prebuilt.PYTHON_VERSION,
+        )
+
+        patcher = patch.dict(prebuilt.ARCHIVES, {"linux-x86_64": record})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def unpack(self, wanted: tuple[str, ...] = ("one",)) -> bool:
+        return self.context.unpack_prebuilt("linux-x86_64", self.unpacked, wanted, on_change=self.count_change)
+
+    def count_change(self) -> None:
+        self.changes += 1
+
+    def list_unpacked(self) -> list[str]:
+        return sorted(str(i.relative_to(self.unpacked)) for i in self.unpacked.rglob("*") if i.is_file())
+
+    def test_unpacks_once(self) -> None:
+        self.assertTrue(self.unpack())
+        self.assertEqual(
+            self.list_unpacked(), ["python-prebuilt.stamp", "python/include/Python.h", "python/lib/one.so"]
+        )
+
+        self.assertFalse(self.unpack())
+        self.assertEqual(self.changes, 1)
+
+    def test_new_pin_replaces_everything(self) -> None:
+        """No file of the previous Python may remain, and what was built from it is invalidated again."""
+
+        self.unpack()
+        self.pin("a-2.tar.gz", {"python/lib/two.so": "2"})
+
+        self.assertTrue(self.unpack())
+        self.assertEqual(self.list_unpacked(), ["python-prebuilt.stamp", "python/lib/two.so"])
+        self.assertEqual(self.changes, 2)
+
+    def test_new_selection_unpacks_again(self) -> None:
+        self.unpack()
+
+        self.assertTrue(self.unpack(("one", "two")))
+        self.assertEqual(self.changes, 2)
+
+    def test_interrupted_unpack_is_redone(self) -> None:
+        """A failure after the files are unpacked, but before the unpack is recorded, must not look complete."""
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.context.unpack_prebuilt("linux-x86_64", self.unpacked, ("one",), on_change=interrupt)
+
+        self.assertTrue(self.unpack())
+        self.assertEqual(self.changes, 1)
+
+    def test_interrupted_replacement_does_not_keep_the_old_stamp(self) -> None:
+        """While a new pin replaces an old one, going back to the old pin must not find its stamp still valid."""
+
+        self.unpack()
+        first = prebuilt.ARCHIVES["linux-x86_64"]
+        self.pin("a-2.tar.gz", {"python/lib/two.so": "2"})
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.context.unpack_prebuilt("linux-x86_64", self.unpacked, ("one",), on_change=interrupt)
+
+        with patch.dict(prebuilt.ARCHIVES, {"linux-x86_64": first}):
+            self.assertTrue(self.unpack())
+
+        self.assertEqual(self.list_unpacked(), ["python-prebuilt.stamp", "python/include/Python.h", "python/lib/one.so"])
+
+    def test_wrong_archive_stops_before_anything_is_deleted(self) -> None:
+        self.unpack()
+        self.pin("a-2.tar.gz", {"python/lib/two.so": "2"}, sha256=OTHER_SHA256)
+
+        with self.assertRaisesRegex(SystemExit, "a-2.tar.gz"):
+            self.unpack()
+
+        self.assertEqual(
+            self.list_unpacked(), ["python-prebuilt.stamp", "python/include/Python.h", "python/lib/one.so"]
+        )
+        self.assertEqual(self.changes, 1)
+
+    def test_version_mismatch_stops_the_build(self) -> None:
+        odd = dataclasses.replace(prebuilt.ARCHIVES["linux-x86_64"], target="mac-arm64", python_version="3.14.0")
+
+        with patch.dict(prebuilt.ARCHIVES, {"mac-arm64": odd}):
+            with self.assertRaisesRegex(SystemExit, "mac-arm64"):
+                self.unpack()
+
+        self.assertFalse(self.unpacked.exists())
+
+
+class InstallTests(DirectoryTestCase):
+    """Installing Python's files beside Ren'Py's own."""
+
+    def test_install_replaces_python_files_only(self) -> None:
+        source = self.directory / "pydist"
+        target = self.directory / "py3-linux-x86_64"
+        source.mkdir()
+        target.mkdir()
+
+        (source / "libpython3.15.so.1.0").write_text("new")
+        (source / "zlib.cpython-315-x86_64-linux-gnu.so").write_text("new")
+
+        (target / "libpython3.15.so.1.0").write_text("old")
+        mapped = open(target / "libpython3.15.so.1.0")
+        self.addCleanup(mapped.close)
+        (target / "_sqlite3.cpython-315-x86_64-linux-gnu.so").write_text("dropped from the selection")
+        (target / "librenpython.so").write_text("Ren'Py's")
+
+        install_files(target, {i.name: i for i in source.iterdir()})
+
+        self.assertEqual(
+            {i.name: i.read_text() for i in target.iterdir()},
+            {
+                "libpython3.15.so.1.0": "new",
+                "zlib.cpython-315-x86_64-linux-gnu.so": "new",
+                "librenpython.so": "Ren'Py's",
+            },
+        )
+
+        # A process that has the old library open, as a running Ren'Py does, must keep seeing the old contents.
+        self.assertEqual(mapped.read(), "old")
+
+
+class ExtensionTests(unittest.TestCase):
+    """Choosing the extension modules to ship, and the installed files to remove."""
+
+    AVAILABLE = [
+        "zlib.cpython-315-x86_64-linux-gnu.so",
+        "math.cpython-315-x86_64-linux-gnu.so",
+        "_sqlite3.cpython-315-x86_64-linux-gnu.so",
+        "_testcapi.cpython-315-x86_64-linux-gnu.so",
+        "README.txt",
+    ]
+
+    def test_names_of_extension_files(self) -> None:
+        cases = {
+            "zlib.cpython-315-x86_64-linux-gnu.so": "zlib",
+            "_ctypes.cpython-315-darwin.so": "_ctypes",
+            "_ssl.cpython-315-aarch64-linux-android.so": "_ssl",
+            "math.cpython-315-iphoneos.so": "math",
+            "_socket.pyd": "_socket",
+            "libpython3.15.so.1.0": None,
+            "libcrypto-3-x64.dll": None,
+            "python315.dll": None,
+            "empty.txt": None,
+        }
+
+        for filename, expected in cases.items():
+            with self.subTest(filename):
+                self.assertEqual(prebuilt.extension_name(filename), expected)
+
+    def test_only_wanted_modules_are_selected(self) -> None:
+        self.assertEqual(
+            prebuilt.select_extensions(self.AVAILABLE, {"zlib", "math"}),
+            ["math.cpython-315-x86_64-linux-gnu.so", "zlib.cpython-315-x86_64-linux-gnu.so"],
+        )
+
+    def test_missing_wanted_module_is_an_error(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "_lzma"):
+            prebuilt.select_extensions(self.AVAILABLE, {"zlib", "_lzma"})
+
+    def test_unshipped_modules_are_not_wanted(self) -> None:
+        """Modules Ren'Py has never shipped, and test modules, must stay out of every target's selection."""
+
+        for target, wanted in prebuilt.WANTED_EXTENSIONS.items():
+            with self.subTest(target):
+                self.assertFalse(wanted & {"_sqlite3", "_decimal", "_curses", "readline", "_tkinter", "_zstd", "_dbm"})
+                self.assertFalse([i for i in wanted if i.startswith(("_test", "xx"))])
+
+    def test_stale_python_files_are_removed_and_others_kept(self) -> None:
+        existing = [
+            "zlib.cpython-315-x86_64-linux-gnu.so",
+            "_sqlite3.cpython-315-x86_64-linux-gnu.so",
+            "old.cpython-312-x86_64-linux-gnu.so",
+            "libpython3.12.so.1.0",
+            "libpython3.15.so.1.0",
+            "_socket.pyd",
+            "python312.dll",
+            "libcrypto-1_1-x64.dll",
+            "libffi-7.dll",
+            "vcruntime140.dll",
+            "libpymod_zlib.so",
+            "libssl_python.so",
+            # Left by an install that was interrupted before its rename.
+            "zlib.cpython-315-x86_64-linux-gnu.so.new",
+            "librenpython.so.new",
+            # Ren'Py's own files, which a Python install must never delete.
+            "librenpython.so",
+            "librenpython.dll",
+            "libsteam_api.so",
+            "libLive2DCubismCore.so",
+            "renpy",
+            "python",
+            "pythonw.exe",
+            "zsync",
+            # Only a whole name counts, not one that merely starts like a Python file.
+            "module.pyd.txt",
+        ]
+
+        wanted = ["zlib.cpython-315-x86_64-linux-gnu.so", "libpython3.15.so.1.0", "vcruntime140.dll"]
+
+        self.assertEqual(
+            prebuilt.stale_files(existing, wanted),
+            sorted([
+                "_sqlite3.cpython-315-x86_64-linux-gnu.so",
+                "old.cpython-312-x86_64-linux-gnu.so",
+                "libpython3.12.so.1.0",
+                "_socket.pyd",
+                "python312.dll",
+                "libcrypto-1_1-x64.dll",
+                "libffi-7.dll",
+                "libpymod_zlib.so",
+                "libssl_python.so",
+                "zlib.cpython-315-x86_64-linux-gnu.so.new",
+            ]),
+        )
+
+
+class AndroidTests(unittest.TestCase):
+    """Android's module file names and the 16 KB page-size check."""
+
+    def test_module_names_round_trip(self) -> None:
+        for module in ["zlib", "_ssl", "xml_helper"]:
+            with self.subTest(module):
+                name = prebuilt.android_lib_name(module)
+                self.assertRegex(name, r"^lib.+\.so$")
+                self.assertEqual(prebuilt.android_module_name(name), module)
+
+    def test_other_libraries_are_not_modules(self) -> None:
+        for name in ["libpython3.15.so", "librenpython.so", "libpymod_.so", "libpymod_zlib.so.1"]:
+            with self.subTest(name):
+                self.assertIsNone(prebuilt.android_module_name(name))
+
+    READELF = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  PHDR           0x000040 0x0000000000000040 0x0000000000000040 0x000230 0x000230 R   0x8
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x0a1c2c 0x0a1c2c R   {first}
+  LOAD           0x0a4000 0x00000000000a4000 0x00000000000a4000 0x1d2f30 0x1d2f30 R E {second}
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x0
+"""
+
+    def test_16k_alignment_passes(self) -> None:
+        prebuilt.check_load_alignment(self.READELF.format(first="0x4000", second="0x10000"), 16384, "lib.so")
+
+    def test_one_4k_segment_fails(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "lib.so.*4096"):
+            prebuilt.check_load_alignment(self.READELF.format(first="0x4000", second="0x1000"), 16384, "lib.so")
+
+    def test_unreadable_output_fails(self) -> None:
+        """An empty or unparsed tool output must not count as a pass."""
+
+        with self.assertRaisesRegex(PrebuiltError, "lib.so"):
+            prebuilt.check_load_alignment("llvm-readelf: error: not an ELF file\n", 16384, "lib.so")
+
+
+class MacTests(unittest.TestCase):
+    """Merging the macOS slices and checking their minimum OS."""
+
+    def test_equal_slices_pair(self) -> None:
+        self.assertEqual(prebuilt.pair_for_lipo(["b.so", "a.dylib"], ["a.dylib", "b.so"]), ["a.dylib", "b.so"])
+
+    def test_differing_slices_are_an_error(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "only in x86_64.*_scproxy.*only in arm64.*extra"):
+            prebuilt.pair_for_lipo(["a.so", "_scproxy.so"], ["a.so", "extra.so"])
+
+    # As llvm-otool -l prints it for python-build-standalone's libpython, including the version of the tool that
+    # built it and a source version, neither of which is an OS version.
+    BUILD_VERSION = """
+Load command 9
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+      sdk 15.0
+    minos {minos}
+   ntools 1
+     tool 4
+  version 23.1.3
+Load command 10
+      cmd LC_SOURCE_VERSION
+  cmdsize 16
+  version 99.0
+"""
+
+    VERSION_MIN = """
+Load command 8
+      cmd LC_VERSION_MIN_MACOSX
+  cmdsize 16
+  version {minos}
+      sdk 10.15
+"""
+
+    def test_supported_minimum_passes(self) -> None:
+        prebuilt.check_min_os(self.BUILD_VERSION.format(minos="10.15"), "10.15", "a.dylib")
+        prebuilt.check_min_os(self.BUILD_VERSION.format(minos="10.9"), "10.15", "a.dylib")
+        prebuilt.check_min_os(self.VERSION_MIN.format(minos="10.13"), "10.15", "a.dylib")
+
+    def test_newer_minimum_fails(self) -> None:
+        """Compared as numbers: 10.9 is older than 10.15, and 11.0 is newer."""
+
+        with self.assertRaisesRegex(PrebuiltError, "a.dylib.*11.0.*10.15"):
+            prebuilt.check_min_os(self.BUILD_VERSION.format(minos="11.0"), "10.15", "a.dylib")
+
+    def test_any_slice_of_a_universal_binary_can_fail(self) -> None:
+        output = self.BUILD_VERSION.format(minos="10.15") + self.BUILD_VERSION.format(minos="12.0")
+
+        with self.assertRaisesRegex(PrebuiltError, "12.0"):
+            prebuilt.check_min_os(output, "11.0", "a.dylib")
+
+    def test_missing_version_fails(self) -> None:
+        """A version in some other load command must not stand in for the minimum OS."""
+
+        output = "Load command 0\n      cmd LC_SEGMENT_64\nLoad command 1\n      cmd LC_SOURCE_VERSION\n  version 0.0\n"
+
+        with self.assertRaisesRegex(PrebuiltError, "Could not find.*a.dylib"):
+            prebuilt.check_min_os(output, "10.15", "a.dylib")
+
+
+class WebTests(unittest.TestCase):
+    """The --web-async modes."""
+
+    def test_known_modes(self) -> None:
+        self.assertEqual(prebuilt.check_web_async("jspi"), "jspi")
+        self.assertEqual(prebuilt.check_web_async("asyncify"), "asyncify")
+
+    def test_unknown_mode_is_an_error(self) -> None:
+        with self.assertRaisesRegex(PrebuiltError, "JSPI"):
+            prebuilt.check_web_async("JSPI")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,7 +2,7 @@ from renpybuild.context import Context
 from renpybuild.task import task
 
 
-@task(kind="platform", always=True)
+@task(kind="host", always=True)
 def iossupport_module(c: Context):
-    c.run("""install -d {{ install }}/lib/{{ pythonver }}/site-packages/""")
-    c.run("""install {{ runtime }}/iossupport.py {{ install }}/lib/{{ pythonver }}/site-packages/""")
+    c.run("""install -d {{ host }}/renpy-site""")
+    c.run("""install {{ runtime }}/iossupport.py {{ host }}/renpy-site""")

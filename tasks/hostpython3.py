@@ -1,29 +1,21 @@
 from renpybuild.context import Context
 from renpybuild.task import task
 
-version = "3.12.8"
 
-
-@task(kind="host", platforms="all")
+@task(kind="host", platforms="all", always=True)
 def unpack_hostpython(c: Context):
-    c.clean()
+    """
+    Unpacks the prebuilt Python that runs on the build machine, and makes it available as {{ host }}/bin/python3.
+    It compiles the standard library to .pyc files and installs the pure-Python packages Ren'Py ships, so it
+    has to be the same version as the Python of every target.
+    """
 
-    c.var("version", version)
-    c.run("tar xaf {{source}}/Python-{{version}}.tar.xz")
+    def discard_packages():
+        # The packages were installed by, and compiled for, the previous host Python.
+        c.rmtree("{{ host }}/renpy-site")
 
+    c.unpack_prebuilt("host", "{{ tmp }}/prebuilt/host", on_change=discard_packages)
 
-@task(kind="host", platforms="all")
-def build_host(c: Context):
-    c.var("version", version)
-
-    c.chdir("Python-{{ version }}")
-
-    c.run("""{{configure}} --prefix="{{ host }}" """)
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup.stdlib")
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup")
-
-    c.run("""{{ make }} install""")
-
-    c.rmtree("{{ host }}/lib/python3.12/config-3.12-x86_64-linux-gnu/Tools/")
-    c.run("install -d {{ host }}/lib/python3.12/config-3.12-x86_64-linux-gnu/Tools/")
-    c.run("cp -a Tools/scripts {{ host }}/lib/python3.12/config-3.12-x86_64-linux-gnu/Tools/scripts")
+    c.run("install -d {{ host }}/bin")
+    c.run("ln -sfn {{ tmp }}/prebuilt/host/python/bin/{{ pythonver }} {{ host }}/bin/python3")
+    c.run("ln -sfn {{ tmp }}/prebuilt/host/python/bin/{{ pythonver }} {{ host }}/bin/{{ pythonver }}")
