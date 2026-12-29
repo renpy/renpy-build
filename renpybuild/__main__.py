@@ -167,6 +167,8 @@ def clean(args):
 
     rmtree(root / "renpy" / "web")
     rmtree(root / "renpy" / "renios")
+    rmtree(root / "renpy" / "renios-prebuilt.saved")
+    rmtree(root / "renpy" / "renios-frameworks.saved")
     rmtree(root / "renpy" / "rapt")
 
 

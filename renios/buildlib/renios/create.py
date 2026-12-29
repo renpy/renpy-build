@@ -3,7 +3,6 @@ import shutil
 import os
 import plistlib
 import re
-import sys
 
 RENIOS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -111,8 +110,6 @@ def create_project(interface, dest, name=None, version="1.0"):
         root = replace_name(root, "XHTE5H7Z79", "XHTE5H7Z79")
         root = replace_name(root, "org.renpy.prototype", "org.renpy.prototype")
         root = replace_name(root, "prototype", "prototype")
-
-    root = replace_name(root, "-lpython2.7", f"-lpython{sys.version_info.major}.{sys.version_info.minor}")
 
     output = xcodeprojer.unparse(root, format="xcode", projectname=name)
 

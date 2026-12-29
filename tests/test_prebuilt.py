@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -332,8 +332,8 @@ class MigrationTests(unittest.TestCase):
         prebuilt.require_migrated("host", {"linux"})
 
     def test_other_platform_is_refused_with_its_phase(self) -> None:
-        with self.assertRaisesRegex(PrebuiltError, "ios.*phase 5"):
-            prebuilt.require_migrated("ios", {"linux"})
+        with self.assertRaisesRegex(PrebuiltError, "web.*phase 6"):
+            prebuilt.require_migrated("web", {"linux"})
 
     def test_libraries_built_per_target(self) -> None:
         cases = [
@@ -855,6 +855,150 @@ Program Headers:
 
         with self.assertRaisesRegex(PrebuiltError, "lib.so"):
             prebuilt.check_load_alignment("llvm-readelf: error: not an ELF file\n", 16384, "lib.so")
+
+
+def list_ios_framework(modules: Iterable[str] = ("zlib", "_ssl")) -> list[str]:
+    """Returns the file list of a small XCframework laid out like python.org's, with `modules` in every directory."""
+
+    files = ["Info.plist", "build/utils.sh", "build/iOS-dylib-Info-template.plist", "lib/python3.15/os.py"]
+
+    for directory, tag in (
+        ("ios-arm64/lib-arm64", "iphoneos"),
+        ("ios-arm64_x86_64-simulator/lib-arm64", "iphonesimulator"),
+        ("ios-arm64_x86_64-simulator/lib-x86_64", "iphonesimulator"),
+    ):
+        files.append(f"{directory}/python3.15/_sysconfigdata__ios_{tag}.py")
+        files.extend(f"{directory}/python3.15/lib-dynload/{i}.cpython-315-{tag}.so" for i in modules)
+        files.append(f"{directory}/python3.15/lib-dynload/_ssl.xcprivacy")
+        files.append(f"{directory}/python3.15/lib-dynload/_sqlite3.xcprivacy")
+
+    for platform in ("ios-arm64", "ios-arm64_x86_64-simulator"):
+        files.extend(f"{platform}/Python.framework/{i}" for i in ("Python", "Info.plist", "Headers/Python.h"))
+        files.extend(f"{platform}/{i}" for i in ("bin/arm64-apple-ios-clang", "lib/libpython3.15.dylib"))
+
+    return files
+
+
+class IOSTests(unittest.TestCase):
+    """What is kept of python.org's iOS XCframework."""
+
+    def test_keeps_what_an_app_build_needs(self) -> None:
+        kept = prebuilt.ios_framework_files(list_ios_framework(["zlib", "_ssl", "_sqlite3"]), {"zlib", "_ssl"})
+
+        self.assertEqual(
+            sorted(kept),
+            sorted(
+                ["Info.plist", "build/utils.sh", "build/iOS-dylib-Info-template.plist"]
+                + [
+                    f"{platform}/Python.framework/{i}"
+                    for platform in ("ios-arm64", "ios-arm64_x86_64-simulator")
+                    for i in ("Python", "Info.plist", "Headers/Python.h")
+                ]
+                + [
+                    f"{directory}/python3.15/lib-dynload/{i}"
+                    for directory, tag in (
+                        ("ios-arm64/lib-arm64", "iphoneos"),
+                        ("ios-arm64_x86_64-simulator/lib-arm64", "iphonesimulator"),
+                        ("ios-arm64_x86_64-simulator/lib-x86_64", "iphonesimulator"),
+                    )
+                    for i in (f"zlib.cpython-315-{tag}.so", f"_ssl.cpython-315-{tag}.so", "_ssl.xcprivacy")
+                ]
+            ),
+        )
+
+    def test_module_missing_for_one_architecture_is_refused(self) -> None:
+        files = list_ios_framework()
+        files.remove("ios-arm64_x86_64-simulator/lib-x86_64/python3.15/lib-dynload/zlib.cpython-315-iphonesimulator.so")
+
+        with self.assertRaisesRegex(PrebuiltError, "lib-x86_64.*zlib"):
+            prebuilt.ios_framework_files(files, {"zlib", "_ssl"})
+
+    def test_architecture_without_modules_is_refused(self) -> None:
+        files = [i for i in list_ios_framework() if "/lib-x86_64/" not in i]
+
+        with self.assertRaisesRegex(PrebuiltError, "lib-x86_64.*ios-sim-x86_64"):
+            prebuilt.ios_framework_files(files, {"zlib", "_ssl"})
+
+    def test_missing_framework_is_refused(self) -> None:
+        files = list_ios_framework()
+        files.remove("ios-arm64/Python.framework/Python")
+
+        with self.assertRaisesRegex(PrebuiltError, "ios-arm64/Python.framework"):
+            prebuilt.ios_framework_files(files, {"zlib", "_ssl"})
+
+    def test_every_architecture_has_a_slice(self) -> None:
+        """Each iOS architecture the build knows has a place in the XCframework, as the per-architecture tasks need."""
+
+        from renpybuild.__main__ import known_platforms
+
+        self.assertEqual(set(prebuilt.IOS_SLICES), {i.arch for i in known_platforms if i.platform == "ios"})
+
+
+class IOSSymbolTests(unittest.TestCase):
+    """Finding Python symbols the iOS static libraries need that nothing provides."""
+
+    def test_parses_symbols_and_skips_headers(self) -> None:
+        output = "\nlibrenpy.a(core.o):\n_PyLong_FromLong\n__Py_NoneStruct\n\nPython (for architecture arm64):\n_SDL_Init\n"
+
+        self.assertEqual(prebuilt.parse_nm_symbols(output), {"_PyLong_FromLong", "__Py_NoneStruct", "_SDL_Init"})
+
+    def test_reports_only_missing_python_symbols(self) -> None:
+        undefined = {"_PyLong_FromLong", "__PyObject_Hidden", "_PyInit_renpy", "_SDL_Init", "_Pythagoras_x", "_malloc"}
+        defined = {"_PyLong_FromLong", "_PyInit_renpy"}
+
+        self.assertEqual(prebuilt.unresolved_python_symbols(undefined, defined), ["_Pythagoras_x", "__PyObject_Hidden"])
+
+    def test_nothing_missing(self) -> None:
+        self.assertEqual(prebuilt.unresolved_python_symbols({"_PyLong_FromLong", "_free"}, {"_PyLong_FromLong"}), [])
+
+
+class KeptDirectoryTests(DirectoryTestCase):
+    """Keeping a directory while the tree around it is replaced."""
+
+    def make_tree(self, name: str, content: str) -> Path:
+        """Creates the directory `name` in the test directory, holding one file with `content`."""
+
+        path = self.directory / name
+        path.mkdir(parents=True)
+        (path / "file").write_text(content)
+
+        return path
+
+    def test_saved_and_restored_over_a_replacement(self) -> None:
+        directory = self.make_tree("tree/kept", "original")
+        saved = self.directory / "kept.saved"
+
+        prebuilt.save_directory(directory, saved)
+        self.assertFalse(directory.exists())
+
+        self.make_tree("tree/kept", "from the replacement")
+        prebuilt.restore_directory(directory, saved)
+
+        self.assertEqual((directory / "file").read_text(), "original")
+        self.assertFalse(saved.exists())
+
+    def test_earlier_saved_copy_wins_over_what_is_in_place(self) -> None:
+        """After an interruption, the saved copy is complete and the directory in place may not be."""
+
+        directory = self.make_tree("tree/kept", "partial")
+        saved = self.make_tree("kept.saved", "complete")
+
+        prebuilt.save_directory(directory, saved)
+        self.assertEqual((saved / "file").read_text(), "complete")
+
+        prebuilt.restore_directory(directory, saved)
+        self.assertEqual((directory / "file").read_text(), "complete")
+        self.assertFalse(saved.exists())
+
+    def test_nothing_to_keep(self) -> None:
+        directory = self.directory / "tree/kept"
+        saved = self.directory / "kept.saved"
+
+        prebuilt.save_directory(directory, saved)
+        self.make_tree("tree/kept", "from the replacement")
+        prebuilt.restore_directory(directory, saved)
+
+        self.assertEqual((directory / "file").read_text(), "from the replacement")
 
 
 class MacTests(unittest.TestCase):

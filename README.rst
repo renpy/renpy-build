@@ -195,12 +195,25 @@ existing customized project:
 4. Update the ``prebuilt/`` libraries from the reference project. Projects still
    using SDL2 need the SDL3 project/linker and entry-point changes as well;
    adding the scene manifest alone is not a migration from SDL2.
-5. Compare the reference Xcode project's build settings and dependencies,
+5. Projects created before Ren'Py used Python 3.15 link a static Python, and
+   need the reference project's Python framework. Copy
+   ``Frameworks/Python.xcframework`` and ``install_python_modules.sh`` from the
+   reference project. In the target's settings, add ``Python.xcframework`` to
+   "Frameworks, Libraries, and Embedded Content" as "Embed & Sign", remove
+   ``-lpython3.12``, ``-lssl``, ``-lcrypto``, ``-llzma`` and ``-lbz2`` from
+   "Other Linker Flags", and set "User Script Sandboxing" to No. Add a Run
+   Script build phase named "Install Python Modules" between "Copy Bundle
+   Resources" and "Embed Frameworks" that runs
+   ``/bin/bash "$PROJECT_DIR/install_python_modules.sh"``. Then run Update
+   Xcode Project in the launcher, so that ``base/`` holds the Python 3.15
+   standard library the script expects. Creating the project again and
+   reapplying customizations is usually less work.
+6. Compare the reference Xcode project's build settings and dependencies,
    including the iOS 15.0 deployment target. Clean and rebuild with Xcode 27.
 
 Do not overwrite the entire plist or customized native sources without merging
 their changes. Linux cross-builds and project-generation tests do not verify
-UIKit launch or presentation behavior. Before shipping, test cold landscape
+that the project builds in Xcode, or UIKit launch or presentation behavior. Before shipping, test cold landscape
 launch, rotation and touch alignment, background/resume, purchase dialogs,
 review requests, and video on the target iOS runtimes, including older supported
 versions. StoreKit controls whether a review prompt is actually shown.

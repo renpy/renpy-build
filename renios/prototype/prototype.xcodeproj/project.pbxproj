@@ -12,6 +12,8 @@
 		E2C6A00430A1000000A0A001 /* DeclaredAgeRange.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E2C6A00330A1000000A0A001 /* DeclaredAgeRange.framework */; };
 		E21AB823285E85C9002B88AF /* MetalANGLE.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = E21AB822285E85C9002B88AF /* MetalANGLE.xcframework */; };
 		E21AB824285E85C9002B88AF /* MetalANGLE.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = E21AB822285E85C9002B88AF /* MetalANGLE.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		E2A5C0023B7F000100B15001 /* Python.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = E2A5C0013B7F000100B15001 /* Python.xcframework */; };
+		E2A5C0033B7F000100B15001 /* Python.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = E2A5C0013B7F000100B15001 /* Python.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		E21AB826285E878A002B88AF /* CoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E21AB81D285E8538002B88AF /* CoreServices.framework */; };
 		E21AB827285E8791002B88AF /* GameController.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E21AB81E285E853B002B88AF /* GameController.framework */; };
 		E22EF4F71A33523800A74B9F /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E22EF4F61A33523800A74B9F /* UIKit.framework */; };
@@ -41,6 +43,7 @@
 			dstSubfolderSpec = 10;
 			files = (
 				E21AB824285E85C9002B88AF /* MetalANGLE.xcframework in Embed Frameworks */,
+				E2A5C0033B7F000100B15001 /* Python.xcframework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -55,6 +58,7 @@
 		E21AB81F285E856F002B88AF /* Frameworks */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Frameworks; sourceTree = "<group>"; };
 		E21AB821285E85B8002B88AF /* ios */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ios; path = ..; sourceTree = "<group>"; };
 		E21AB822285E85C9002B88AF /* MetalANGLE.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = MetalANGLE.xcframework; path = Frameworks/MetalANGLE.xcframework; sourceTree = "<group>"; };
+		E2A5C0013B7F000100B15001 /* Python.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = Python.xcframework; path = Frameworks/Python.xcframework; sourceTree = "<group>"; };
 		E22EF4C51A33491200A74B9F /* prototype.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = prototype.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E22EF4F61A33523800A74B9F /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
 		E22EF4F81A33524600A74B9F /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
@@ -97,6 +101,7 @@
 				E22EF4F91A33524600A74B9F /* Foundation.framework in Frameworks */,
 				E22EF4F71A33523800A74B9F /* UIKit.framework in Frameworks */,
 				E21AB823285E85C9002B88AF /* MetalANGLE.xcframework in Frameworks */,
+				E2A5C0023B7F000100B15001 /* Python.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -108,6 +113,7 @@
 			children = (
 				E2C6A00330A1000000A0A001 /* DeclaredAgeRange.framework */,
 				E21AB822285E85C9002B88AF /* MetalANGLE.xcframework */,
+				E2A5C0013B7F000100B15001 /* Python.xcframework */,
 				E21AB821285E85B8002B88AF /* ios */,
 				E2F6E416241629FB00E81516 /* base */,
 				E21AB81F285E856F002B88AF /* Frameworks */,
@@ -156,6 +162,7 @@
 				E22EF4C11A33491200A74B9F /* Sources */,
 				E22EF4C21A33491200A74B9F /* Frameworks */,
 				E22EF4C31A33491200A74B9F /* Resources */,
+				E2A5C0043B7F000100B15001 /* Install Python Modules */,
 				E21AB825285E85C9002B88AF /* Embed Frameworks */,
 			);
 			buildRules = (
@@ -214,6 +221,29 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		E2A5C0043B7F000100B15001 /* Install Python Modules */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Install Python Modules";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\n/bin/bash \"$PROJECT_DIR/install_python_modules.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		E22EF4C11A33491200A74B9F /* Sources */ = {
@@ -355,6 +385,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XHTE5H7Z79;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = "$(SRCROOT)/Info.plist";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -371,7 +402,6 @@
 				OTHER_LDFLAGS = (
 					"-lrenpython",
 					"-lrenpy",
-					"-lpython3.12",
 					"-lassimp",
 					"-lavformat",
 					"-lavcodec",
@@ -395,10 +425,6 @@
 					"-lfribidi",
 					"-lfreetype",
 					"-lffi",
-					"-lssl",
-					"-lcrypto",
-					"-llzma",
-					"-lbz2",
 					"-lz",
 					"-lstdc++",
 				);
@@ -417,6 +443,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XHTE5H7Z79;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = "$(SRCROOT)/Info.plist";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -431,7 +458,6 @@
 				OTHER_LDFLAGS = (
 					"-lrenpython",
 					"-lrenpy",
-					"-lpython3.12",
 					"-lassimp",
 					"-lavformat",
 					"-lavcodec",
@@ -455,10 +481,6 @@
 					"-lfribidi",
 					"-lfreetype",
 					"-lffi",
-					"-lssl",
-					"-lcrypto",
-					"-llzma",
-					"-lbz2",
 					"-lz",
 					"-lstdc++",
 				);

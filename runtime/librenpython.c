@@ -327,6 +327,11 @@ static void find_python_home(const char *path) {
 #ifdef MAC
     /* On macOS they are beside the executable, in the app's MacOS directory or lib/py3-mac-universal. */
     char *extension_path = format_runtime_path("", "");
+#elif defined(IOS)
+    /*
+     * On iOS the app's build puts a .fwork file for each module here, naming the framework that holds it.
+     */
+    char *extension_path = format_runtime_path(path, "/lib/" PYTHONVER "/lib-dynload");
 #else
     char *extension_path = format_runtime_path(path, "/lib/py3-" RENPY_PLATFORM_NAME "-" RENPY_ARCH_NAME);
 #endif

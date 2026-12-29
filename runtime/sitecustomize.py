@@ -320,4 +320,8 @@ sys.path.append(pythonlib + "/../" + PY_RENPY_PLATFORM)
 if RENPY_PLATFORM.startswith("mac-"):
     sys.path.append(os.path.dirname(sys.executable))
 
+# On iOS, the app's build leaves a .fwork file here for each extension module, naming the framework that holds it.
+if RENPY_PLATFORM.startswith("ios-"):
+    sys.path.append(pythonlib + "/lib-dynload")
+
 sys.path = [os.path.abspath(i) for i in sys.path]

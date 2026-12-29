@@ -528,11 +528,18 @@ def link_windows(c: Context):
 
 @task(kind="arch", always=True, platforms="ios")
 def link_ios(c: Context):
+    """
+    Archives Ren'Py's runtime for this architecture, and records that the architecture's libraries were compiled
+    against the current Python. renios's lipo_all only merges architectures with that record.
+    """
 
     c.unlink("librenpython.a")
     c.run("""{{ AR }} --format=darwin -r librenpython.a librenpython.o""")
     c.run("""install -d {{install}}/lib""")
     c.run("""install librenpython.a {{ install }}/lib""")
+
+    stamp = c.path("{{ install }}") / prebuilt.IOS_SLICE_STAMP
+    stamp.write_text(prebuilt.stamp_for(prebuilt.ARCHIVES["ios"], prebuilt.IOS_EXTENSIONS))
 
 
 @task(kind="arch", platforms="web", always=True)

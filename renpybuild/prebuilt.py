@@ -136,11 +136,10 @@ def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) ->
 
 # Migration ####################################################################
 
-MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android"})
+MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android", "ios"})
 """The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
 
 MIGRATION_PHASES: dict[str, str] = {
-    "ios": "phase 5",
     "web": "phase 6",
 }
 
@@ -565,6 +564,18 @@ The extension modules shipped on Android. Python for Android has no _multiproces
 _asyncio, pwd and the others built into Linux's libpython, apart from _ssl and _hashlib, are built in here too.
 """
 
+IOS_EXTENSIONS: frozenset[str] = COMMON_EXTENSIONS | {
+    "_hashlib",
+    "_ssl",
+    "fcntl",
+    "resource",
+    "termios",
+}
+"""
+The extension modules shipped on iOS, taken from every slice of python.org's XCframework. iOS has no subprocesses,
+so there is no _posixsubprocess or _multiprocessing.
+"""
+
 WANTED_EXTENSIONS: dict[str, frozenset[str]] = {
     # _ssl, _hashlib, _asyncio, _datetime, _contextvars, _opcode, _typing and pwd are built into libpython here.
     "linux-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
@@ -759,6 +770,148 @@ def stale_files(existing: Iterable[str], wanted: Iterable[str]) -> list[str]:
         if (name not in wanted and is_owned(name))
         or (name.endswith(INSTALL_SUFFIX) and is_owned(name.removesuffix(INSTALL_SUFFIX)))
     )
+
+
+# iOS ##########################################################################
+
+
+@dataclass(frozen=True)
+class IOSSlice:
+    """Where one of Ren'Py's iOS architectures is in python.org's XCframework."""
+
+    slice: str
+    """The directory of the XCframework slice, which holds Python.framework and the headers."""
+
+    lib: str
+    """The directory in the slice with this architecture's extension modules, as python<ver>/lib-dynload."""
+
+
+IOS_SLICES: dict[str, IOSSlice] = {
+    "arm64": IOSSlice("ios-arm64", "lib-arm64"),
+    "sim-arm64": IOSSlice("ios-arm64_x86_64-simulator", "lib-arm64"),
+    "sim-x86_64": IOSSlice("ios-arm64_x86_64-simulator", "lib-x86_64"),
+}
+"""The XCframework slice and architecture directory of each iOS architecture Ren'Py builds."""
+
+IOS_SLICE_STAMP: str = "renpython-prebuilt.stamp"
+"""
+The file in an iOS architecture's install directory that records the Python its libraries were compiled against.
+It is removed before that architecture's headers are replaced and written when its libraries are done.
+"""
+
+
+def ios_framework_files(files: Iterable[str], wanted: Iterable[str] = IOS_EXTENSIONS) -> list[str]:
+    """
+    Returns the paths to keep from python.org's XCframework, given `files`, the relative paths of all its files.
+    What is kept is what an app build needs: the XCframework's Info.plist, the files in build/, each slice's
+    Python.framework, and the extension modules in `wanted` with their privacy manifests. The standard library,
+    the headers outside the frameworks, the compiler wrappers and the other modules are left out.
+
+    Raises PrebuiltError when one of Ren'Py's iOS architectures has no Python.framework or no modules, or when a
+    directory of modules lacks a wanted one.
+    """
+
+    wanted = set(wanted)
+    files = sorted(files)
+    kept: list[str] = []
+    found: dict[str, set[str]] = {}
+
+    for path in files:
+        parts = path.split("/")
+
+        if path == "Info.plist" or parts[0] == "build":
+            kept.append(path)
+            continue
+
+        if len(parts) >= 3 and parts[1] == "Python.framework":
+            kept.append(path)
+            continue
+
+        # <slice>/lib-<arch>/python<ver>/lib-dynload/<file>
+        if len(parts) == 5 and parts[1].startswith("lib-") and parts[3] == "lib-dynload":
+            directory = "/".join(parts[:4])
+            modules = found.setdefault(directory, set())
+            name = extension_name(parts[4])
+
+            if name is None and parts[4].endswith(".xcprivacy"):
+                # The privacy manifest of the module with the same name, which the app build installs with it.
+                if parts[4][: -len(".xcprivacy")] in wanted:
+                    kept.append(path)
+
+            elif name in wanted:
+                modules.add(name)
+                kept.append(path)
+
+    for arch, location in IOS_SLICES.items():
+        if f"{location.slice}/Python.framework/Python" not in files:
+            raise PrebuiltError(f"The iOS XCframework holds no {location.slice}/Python.framework for ios-{arch}.")
+
+        if not any(directory.startswith(f"{location.slice}/{location.lib}/") for directory in found):
+            raise PrebuiltError(
+                f"The iOS XCframework holds no extension modules in {location.slice}/{location.lib} for ios-{arch}."
+            )
+
+    for directory, modules in sorted(found.items()):
+        missing = wanted - modules
+
+        if missing:
+            raise PrebuiltError(f"{directory} lacks these extension modules: {', '.join(sorted(missing))}.")
+
+    return kept
+
+
+def save_directory(directory: Path, saved: Path) -> None:
+    """
+    Moves `directory` aside to `saved`, so that the tree holding it can be replaced; restore_directory moves it
+    back. The two must be on one filesystem, so that each move is a single rename and an interruption leaves
+    the contents either in place or wholly saved. If `saved` already exists, an earlier replacement was
+    interrupted before the directory was moved back, and `saved` is the complete copy: it is left alone, and
+    whatever is at `directory` is what restore_directory will discard.
+    """
+
+    if saved.exists():
+        return
+
+    if directory.exists():
+        directory.rename(saved)
+
+
+def restore_directory(directory: Path, saved: Path) -> None:
+    """
+    Moves what save_directory saved back to `directory`, replacing anything there. Does nothing when there was
+    nothing to save.
+    """
+
+    if not saved.exists():
+        return
+
+    if directory.exists():
+        shutil.rmtree(directory)
+
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    saved.rename(directory)
+
+
+def parse_nm_symbols(output: str) -> set[str]:
+    """
+    Returns the symbol names in `output`, the output of llvm-nm with --format=just-symbols. The lines that name an
+    archive member or an architecture, which end with a colon, are skipped.
+    """
+
+    return {line.strip() for line in output.splitlines() if line.strip() and not line.rstrip().endswith(":")}
+
+
+def unresolved_python_symbols(undefined: Iterable[str], defined: Iterable[str]) -> list[str]:
+    """
+    Returns the Python symbols in `undefined`, the symbols Ren'Py's static iOS libraries need, that are not in
+    `defined`, the symbols those libraries and Python.framework provide. Python's symbols are the ones starting
+    with Py or _Py, after the underscore every Mach-O C symbol begins with. The iOS libraries are only linked
+    when an app is built in Xcode, so this is how the build finds a Python function the framework doesn't export.
+    """
+
+    defined = set(defined)
+
+    return sorted(i for i in set(undefined) if re.match(r"__?Py", i) and i not in defined)
 
 
 # Android ######################################################################

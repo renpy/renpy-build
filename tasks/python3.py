@@ -229,39 +229,61 @@ def check_mac_min_os(c: Context, files: dict[str, Path]):
             raise SystemExit(f"{c.task_name}: {e}")
 
 
-@task(kind="arch", platforms="ios")
-def unpack(c: Context):
-    c.clean()
+@task(kind="platform", platforms="ios", always=True)
+def prebuilt_ios(c: Context):
+    """
+    Unpacks python.org's iOS XCframework, and installs the part of it an app build needs (see
+    prebuilt.ios_framework_files) as renios's prototype/Frameworks/Python.xcframework. The Xcode project links
+    and embeds it, and its build script installs the extension modules from it.
+    """
 
-    c.var("version", version)
-    c.run("tar xaf {{source}}/Python-{{version}}.tar.xz")
+    wanted = prebuilt_python.IOS_EXTENSIONS
+    unpacked = c.path("{{ tmp }}/prebuilt/ios")
+
+    def invalidate():
+        for arch in prebuilt_python.IOS_SLICES:
+            invalidate_python_dependents(c, "ios-" + arch)
+
+    c.unpack_prebuilt("ios", unpacked, wanted, on_change=invalidate)
+
+    source = unpacked / "Python.xcframework"
+    files = [str(i.relative_to(source)) for i in source.rglob("*") if i.is_file() and not i.is_symlink()]
+
+    try:
+        kept = prebuilt_python.ios_framework_files(files, wanted)
+    except prebuilt_python.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
+
+    # Build the new copy beside the installed one, then replace the whole directory.
+    final = c.path("{{ renios }}/prototype/Frameworks/Python.xcframework")
+    new = final.with_name(final.name + ".new")
+
+    for leftover in (new, final.with_name(final.name + ".old")):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+
+    for relative in kept:
+        destination = new / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, destination)
+
+    prebuilt_python.swap_directory(new, final)
 
 
-@task(kind="arch", platforms="ios")
-def patch_posix(c: Context):
-    c.var("version", version)
+@task(kind="arch", platforms="ios", always=True)
+def ios_headers(c: Context):
+    """
+    Puts the headers of this architecture's slice of the iOS XCframework in {{ install }}/include/{{ pythonver }}.
+    The record that this architecture's libraries match the current Python is removed first; link_ios writes it
+    again once they have been compiled against these headers.
+    """
 
-    c.chdir("Python-{{ version }}")
-    c.patch("Python-{{ version }}/cross-darwin.diff")
+    (c.path("{{ install }}") / prebuilt_python.IOS_SLICE_STAMP).unlink(missing_ok=True)
 
-    # Needs to be here because we use the Linux version of ssl.py on windows,
-    # during a full build, not the patched Windows version.
-    c.patch("Python-{{ version }}/fix-ssl-dont-use-enum_certificates.diff")
+    location = prebuilt_python.IOS_SLICES[c.arch]
+    headers = c.path("{{ tmp }}/prebuilt/ios/Python.xcframework") / location.slice / "Python.framework" / "Headers"
 
-    c.run(""" autoreconf -vfi """)
-
-
-@task(kind="arch", platforms="ios")
-def patch_ios(c: Context):
-    c.var("version", version)
-
-    c.chdir("Python-{{ version }}")
-    c.patch("Python-{{ version }}/ios-posixmodule.diff")
-
-    c.run("cp {{patches}}/_scproxy.pyx Modules")
-    c.chdir("Modules")
-    c.run("rm -f _scproxy.c")
-    c.run("cython _scproxy.pyx")
+    c.copytree(str(headers), "{{ install }}/include/{{ pythonver }}")
 
 
 def common(c: Context):
@@ -296,31 +318,6 @@ def common_post(c: Context):
         c.var("i", i)
 
         c.copy("{{ host }}/lib/{{pythonver}}/{{ i }}", "{{ install }}/lib/{{pythonver}}/{{ i }}")
-
-
-@task(kind="arch", platforms="ios")
-def build_ios(c: Context):
-    common(c)
-
-    with open(c.path("config.site"), "a") as f:
-        f.write("ac_cv_little_endian_double=yes\n")
-        # f.write("ac_cv_header_langinfo_h=no\n")
-        f.write("ac_cv_func_getentropy=no\n")
-        f.write("ac_cv_have_long_long_format=yes\n")
-        f.write("ac_cv_func_clock_settime=no\n")
-        f.write("ac_cv_func_dup3=no\n")
-        f.write("ac_cv_func_pipe2=no\n")
-
-    c.run("""
-        {{configure}} {{ cross_config }}
-        --prefix="{{ install }}"
-        --disable-toolbox-glue
-        --enable-ipv6
-        --with-build-python={{host}}/bin/python3
-        --with-ensurepip=no
-    """)
-
-    common_post(c)
 
 
 @task(kind="arch", platforms="web")
