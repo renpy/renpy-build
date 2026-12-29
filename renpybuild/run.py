@@ -414,10 +414,14 @@ def build_environment(c):
         c.var("configure", "emconfigure ./configure")
         c.var("cmake_configure", "emcmake cmake")
 
-        c.env("CFLAGS", "{{ CFLAGS }} -O3 -sUSE_LIBPNG -sUSE_LIBJPEG=1 -sUSE_BZIP2=1 -sUSE_ZLIB=1")
+        # The exception and longjmp support depends on --web-async, and must be the same in every object linked.
+        c.var("web_mode_flags", " ".join(prebuilt.web_compile_args(c.args.web_async)))
+        c.var("web_exception_flags", " ".join(prebuilt.web_exception_args(c.args.web_async)))
+
+        c.env("CFLAGS", "{{ CFLAGS }} -O3 {{ web_mode_flags }} -sUSE_LIBPNG -sUSE_LIBJPEG=1 -sUSE_BZIP2=1 -sUSE_ZLIB=1")
         c.env(
             "LDFLAGS",
-            "{{ LDFLAGS }} -O3 -sUSE_LIBPNG -sUSE_LIBJPEG=1 -sUSE_BZIP2=1 -sUSE_ZLIB=1 -sEMULATE_FUNCTION_POINTER_CASTS=1",
+            "{{ LDFLAGS }} -O3 {{ web_mode_flags }} -sUSE_LIBPNG -sUSE_LIBJPEG=1 -sUSE_BZIP2=1 -sUSE_ZLIB=1 -sEMULATE_FUNCTION_POINTER_CASTS=1",
         )
 
         c.var("emscriptenbin", "{{ cross }}/upstream/emscripten")

@@ -1,0 +1,130 @@
+--- a/Python/ceval_macros.h	2026-12-29 14:23:25.691147432 -0500
++++ b/Python/ceval_macros.h	2026-12-29 14:23:25.698320723 -0500
+@@ -79,15 +79,34 @@
+ #   define TAIL_CALL_ARGS frame, stack_pointer, tstate, next_instr, instruction_funcptr_table, oparg
+ #endif
+ 
++/* Ren'Py: On Emscripten, the handlers of the tail-calling interpreter do not
++ * tail call. Asyncify can't transform WebAssembly tail calls, and without them
++ * each instruction would deepen the C stack. Instead, a handler records the
++ * handler to run next and its arguments in _Py_TrampolineNext and returns
++ * _Py_TRAMPOLINE_CONTINUE to the loop in _PyEval_EvalFrameDefault, which
++ * makes the call. This keeps one small C function per instruction, which is
++ * what Asyncify needs to transform the interpreter at a reasonable cost. */
++#if _Py_TAIL_CALL_INTERP && defined(__EMSCRIPTEN__)
++#   define _Py_TAIL_CALL_TRAMPOLINE 1
++#else
++#   define _Py_TAIL_CALL_TRAMPOLINE 0
++#endif
++
+ #if _Py_TAIL_CALL_INTERP
+-#   if defined(__clang__) || defined(__GNUC__)
++#   if _Py_TAIL_CALL_TRAMPOLINE
++#       ifdef Py_STATS
++#           error "The Emscripten tail-calling interpreter does not support Py_STATS."
++#       endif
++#       define Py_PRESERVE_NONE_CC
++#   elif defined(__clang__) || defined(__GNUC__)
+ #       if !_Py__has_attribute(preserve_none) || !_Py__has_attribute(musttail)
+ #           error "This compiler does not have support for efficient tail calling."
+ #       endif
+ #   elif defined(_MSC_VER) && (_MSC_VER < 1950)
+ #       error "You need at least VS 2026 / PlatformToolset v145 for tail calling."
+ #   endif
+-#   if defined(_MSC_VER) && !defined(__clang__)
++#   if _Py_TAIL_CALL_TRAMPOLINE
++#   elif defined(_MSC_VER) && !defined(__clang__)
+ #      define Py_MUSTTAIL [[msvc::musttail]]
+ #      define Py_PRESERVE_NONE_CC __preserve_none
+ #   else
+@@ -101,6 +120,46 @@
+ #   define TRACING_DISPATCH_TABLE instruction_funcptr_tracing_table
+ #   define TARGET(op) Py_NO_INLINE PyObject *Py_PRESERVE_NONE_CC _TAIL_CALL_##op(TAIL_CALL_PARAMS)
+ 
++#   if _Py_TAIL_CALL_TRAMPOLINE
++    /* The handler the loop in _PyEval_EvalFrameDefault calls next, and the
++     * arguments it passes. It is filled in just before a handler returns
++     * _Py_TRAMPOLINE_CONTINUE and read as soon as that handler has returned,
++     * so one is enough, however deeply the interpreter is nested. */
++    typedef struct {
++        py_tail_call_funcptr handler;
++        _PyInterpreterFrame *frame;
++        _PyStackRef *stack_pointer;
++        _Py_CODEUNIT *next_instr;
++        const void *instruction_funcptr_table;
++        int oparg;
++    } _Py_TrampolineCall;
++
++    static _Py_TrampolineCall _Py_TrampolineNext;
++
++    /* Returned by a handler in place of a result when _Py_TrampolineNext
++     * holds a call to make. It is not a valid object, and is never NULL. */
++#   define _Py_TRAMPOLINE_CONTINUE ((PyObject *)&_Py_TrampolineNext)
++
++#   define _Py_TRAMPOLINE_CALL(HANDLER, NEXT_INSTR) \
++        do { \
++            _Py_TrampolineNext.handler = (HANDLER); \
++            _Py_TrampolineNext.frame = frame; \
++            _Py_TrampolineNext.stack_pointer = stack_pointer; \
++            _Py_TrampolineNext.next_instr = (NEXT_INSTR); \
++            _Py_TrampolineNext.instruction_funcptr_table = instruction_funcptr_table; \
++            _Py_TrampolineNext.oparg = oparg; \
++            return _Py_TRAMPOLINE_CONTINUE; \
++        } while (0)
++
++#   define DISPATCH_GOTO() \
++        _Py_TRAMPOLINE_CALL(((py_tail_call_funcptr *)instruction_funcptr_table)[opcode], next_instr)
++#   define DISPATCH_GOTO_NON_TRACING() \
++        _Py_TRAMPOLINE_CALL(((py_tail_call_funcptr *)DISPATCH_TABLE)[opcode], next_instr)
++#   define JUMP_TO_LABEL(name) \
++        _Py_TRAMPOLINE_CALL(_TAIL_CALL_##name, next_instr)
++#   define JUMP_TO_PREDICTED(name) \
++        _Py_TRAMPOLINE_CALL(_TAIL_CALL_##name, this_instr)
++#   else
+ #   define DISPATCH_GOTO() \
+         do { \
+             Py_MUSTTAIL return (((py_tail_call_funcptr *)instruction_funcptr_table)[opcode])(TAIL_CALL_ARGS); \
+@@ -124,6 +183,7 @@
+                 Py_MUSTTAIL return (_TAIL_CALL_##name)(frame, stack_pointer, tstate, this_instr, instruction_funcptr_table, oparg); \
+             } while (0)
+ #   endif
++#   endif
+ #    define LABEL(name) TARGET(name)
+ #elif USE_COMPUTED_GOTOS
+ #  define DISPATCH_TABLE_VAR opcode_targets
+--- a/Python/ceval.c	2026-12-29 14:23:25.691080493 -0500
++++ b/Python/ceval.c	2026-12-29 14:23:38.198917659 -0500
+@@ -1367,6 +1367,10 @@
+ #if _Py_TAIL_CALL_INTERP
+ #   if Py_STATS
+         return _TAIL_CALL_error(frame, stack_pointer, tstate, next_instr, instruction_funcptr_handler_table, 0, lastopcode);
++#   elif _Py_TAIL_CALL_TRAMPOLINE
++        _Py_TrampolineNext = (_Py_TrampolineCall) {
++            _TAIL_CALL_error, frame, stack_pointer, next_instr, instruction_funcptr_handler_table, 0 };
++        goto trampoline;
+ #   else
+         return _TAIL_CALL_error(frame, stack_pointer, tstate, next_instr, instruction_funcptr_handler_table, 0);
+ #   endif
+@@ -1378,6 +1382,22 @@
+ #if _Py_TAIL_CALL_INTERP
+ #   if Py_STATS
+         return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, instruction_funcptr_handler_table, 0, lastopcode);
++#   elif _Py_TAIL_CALL_TRAMPOLINE
++    _Py_TrampolineNext = (_Py_TrampolineCall) {
++        _TAIL_CALL_start_frame, frame, NULL, NULL, instruction_funcptr_handler_table, 0 };
++
++trampoline:
++    /* Ren'Py: Call handlers until one returns a result, see ceval_macros.h. */
++    for (;;) {
++        _Py_TrampolineCall call = _Py_TrampolineNext;
++
++        PyObject *result = call.handler(
++            call.frame, call.stack_pointer, tstate, call.next_instr, call.instruction_funcptr_table, call.oparg);
++
++        if (result != _Py_TRAMPOLINE_CONTINUE) {
++            return result;
++        }
++    }
+ #   else
+         return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, instruction_funcptr_handler_table, 0);
+ #   endif

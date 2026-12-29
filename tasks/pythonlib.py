@@ -321,8 +321,11 @@ def python3_web(c: Context):
         c.path("{{ source }}/brotli"),
     ]
 
+    # Everything in {{ distlib }} goes into the runtime's data file, so the standard library of another Python
+    # version that an earlier build left there must go.
+    c.clean("{{ distlib }}")
+
     dist = c.path("{{ distlib }}/{{ pythonver }}")
-    c.clean("{{ distlib }}/{{ pythonver }}")
 
     build_stdlib(c, search, dist, strict=False)
 

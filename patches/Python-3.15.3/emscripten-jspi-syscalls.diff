@@ -1,0 +1,55 @@
+--- a/Python/emscripten_syscalls.c	2026-12-29 14:55:44.031843571 -0500
++++ b/Python/emscripten_syscalls.c	2026-12-29 14:55:44.039735953 -0500
+@@ -51,6 +51,17 @@
+ #define EM_JS_MACROS(ret, func_name, args, body...)                            \
+   EM_JS(ret, func_name, args, body)
+ 
++// Ren'Py: Whether to use the browser's stack switching (JSPI) to wait in read
++// and poll. The suspending imports below only work when main was entered
++// through a promising export, which is the case when Ren'Py's runtime is
++// linked with -sJSPI, the only build that defines RENPY_EMSCRIPTEN_JSPI. An
++// Asyncify build must not use them, even in a browser that has JSPI.
++#ifdef RENPY_EMSCRIPTEN_JSPI
++#define RENPY_STACK_SWITCHING (!!WebAssembly.promising)
++#else
++#define RENPY_STACK_SWITCHING false
++#endif
++
+ EM_JS_MACROS(void, _emscripten_promising_main_js, (void), {
+     // Define FS.createAsyncInputDevice(), This is quite similar to
+     // FS.createDevice() defined here:
+@@ -100,10 +111,15 @@
+         FS.registerDevice(dev, ops);
+         return FS.mkdev(path, mode, dev);
+     };
+-    if (!WebAssembly.promising) {
++    if (!RENPY_STACK_SWITCHING) {
+         // No stack switching support =(
+         return;
+     }
++    if (typeof resolveGlobalSymbol === "undefined") {
++        // Ren'Py: without dynamic linking there is no symbol resolver to
++        // wrap, and emscripten's own JSPI support makes main promising.
++        return;
++    }
+     const origResolveGlobalSymbol = resolveGlobalSymbol;
+     if (ENVIRONMENT_IS_NODE && !Module.onExit) {
+         Module.onExit = (code) => process.exit(code);
+@@ -153,7 +169,7 @@
+     size_t iovcnt,
+     __wasi_size_t *nread
+ ), {
+-    if (!WebAssembly.promising) {
++    if (!RENPY_STACK_SWITCHING) {
+         return null;
+     }
+     var stream;
+@@ -235,7 +251,7 @@
+ _Static_assert(sizeof(struct pollfd) == 8, "Unepxected pollfd struct layout");
+ 
+ EM_JS_MACROS(__externref_t, __maybe_poll_async, (intptr_t fds, int nfds, int timeout), {
+-    if (!WebAssembly.promising) {
++    if (!RENPY_STACK_SWITCHING) {
+         return null;
+     }
+     return (async function() {

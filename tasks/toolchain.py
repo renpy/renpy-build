@@ -1,5 +1,6 @@
 from renpybuild.context import Context
 from renpybuild.task import task
+from renpybuild import prebuilt
 
 import os
 import shlex
@@ -136,3 +137,16 @@ def embuilder(c: Context):
     c.run("embuilder build zlib")
     c.run("embuilder build libjpeg")
     c.run("embuilder build libpng")
+
+
+@task(platforms="web", always=True)
+def check_web_async(c: Context):
+    """
+    Makes every web library build again when --web-async differs from the mode the libraries in the install
+    directory were compiled for, or when that mode is unknown.
+    """
+
+    stamp = c.path("{{ install }}") / prebuilt.WEB_MODE_STAMP
+
+    if prebuilt.reset_web_mode(stamp, c.path("{{ tmp }}/complete"), c.args.web_async):
+        print(f"Building every web library for --web-async {c.args.web_async}.")

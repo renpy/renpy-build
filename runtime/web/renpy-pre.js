@@ -282,6 +282,58 @@ Module.preRun = Module.preRun || [ ];
         reportError("The game aborted unexpectedly.");
     };
 
+    /***************************************************************************
+     * Check that the browser can run this build.
+     **************************************************************************/
+
+    // How this build yields to the browser, "jspi" or "asyncify". The build fills this in.
+    const WEB_ASYNC = "@WEB_ASYNC@";
+
+    /**
+     * A JSPI build needs the browser's JavaScript Promise Integration. Without it, the script that loads the
+     * game would fail with an error that means nothing to a player, so this reports what is needed and stops
+     * the page before that script is loaded.
+     */
+    function checkBrowser() {
+        if (WEB_ASYNC !== "jspi") {
+            return;
+        }
+
+        if (typeof WebAssembly === "object" && typeof WebAssembly.Suspending === "function") {
+            return;
+        }
+
+        canvas.remove();
+
+        if (presplash) {
+            presplash.remove();
+        }
+
+        reportError(
+            "This game needs a web browser that supports WebAssembly JavaScript Promise Integration (JSPI), " +
+            "and this browser does not. Please update your browser, or try a recent version of Chrome or Edge.");
+    }
+
+    checkBrowser();
+
+    /**
+     * In a JSPI build the game's main function runs inside a promise, so an error that stops the game rejects
+     * that promise instead of raising an exception. If emscripten started main itself, nothing would see the
+     * rejection and the page would just stall. So this starts main once the runtime is ready, and reports a
+     * rejection like other errors.
+     */
+    function runMain() {
+        Module.callMain(Module.arguments || []).catch((e) => {
+            canvas.remove();
+            reportError("The game stopped unexpectedly", (e instanceof Error) ? e : new Error(String(e)));
+        });
+    }
+
+    if (WEB_ASYNC === "jspi") {
+        Module.noInitialRun = true;
+        Module.onRuntimeInitialized = runMain;
+    }
+
     /**
      * Initialize the filesystem.
      */

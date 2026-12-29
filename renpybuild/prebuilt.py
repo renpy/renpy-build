@@ -136,12 +136,10 @@ def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) ->
 
 # Migration ####################################################################
 
-MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android", "ios"})
+MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android", "ios", "web"})
 """The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
 
-MIGRATION_PHASES: dict[str, str] = {
-    "web": "phase 6",
-}
+MIGRATION_PHASES: dict[str, str] = {}
 
 
 def require_migrated(platform: str, migrated: Iterable[str] = MIGRATED) -> None:
@@ -1068,6 +1066,296 @@ def check_min_os(otool_output: str, limit: str, name: str) -> None:
 
 WEB_ASYNC_MODES: tuple[str, ...] = ("jspi", "asyncify")
 """The ways the web runtime can yield to the browser. The first is the default."""
+
+
+WEB_STAMP: str = "web-python.stamp"
+"""The file in the web install directory that records the Python compiled there, including its --web-async mode."""
+
+WEB_SOURCE_RECIPE: int = 1
+"""The revision of the steps that compile Python for the web. Increase it when they change."""
+
+WEB_DISABLED_MODULES: frozenset[str] = frozenset({"_remote_debugging", "_sqlite3"})
+"""
+The extension modules Python's build would compile for the web that Ren'Py does not ship. On the web the modules
+are part of libpython, so each one left in is in every game's download.
+"""
+
+
+def web_configure_args(mode: str) -> list[str]:
+    """
+    Returns the configure arguments that build the interpreter for a --web-async mode. With Asyncify, every C
+    function a yield passes through is rewritten so it can unwind and rewind, which is too slow and too large for
+    the single function of the default interpreter loop; the tail-calling interpreter has one small function per
+    bytecode instead. With JSPI the browser switches stacks, and the default loop is used.
+    """
+
+    check_web_async(mode)
+
+    if mode == "asyncify":
+        return ["--with-tail-call-interp"]
+
+    return []
+
+
+WEB_MODE_STAMP: str = "web-async.stamp"
+"""The file in the web install directory that records the --web-async mode every web library there was compiled for."""
+
+WEB_TOOLCHAIN_TASKS: frozenset[str] = frozenset({"emsdk-toolchain", "embuilder-toolchain"})
+"""The web tasks, as "<function>-<module>", that install the compiler. Their output is the same in every mode."""
+
+
+def web_compile_args(mode: str) -> list[str]:
+    """
+    Returns the arguments every web compile and link takes in a --web-async mode. Emscripten's default setjmp and
+    C++ exception support calls back into wasm through JavaScript, and JSPI cannot switch stacks while a JavaScript
+    frame is on the stack, so that mode uses WebAssembly's own exception handling for both. Objects compiled the
+    two ways cannot be linked together.
+    """
+
+    check_web_async(mode)
+
+    if mode == "jspi":
+        return ["-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm"]
+
+    return []
+
+
+def web_python_args(mode: str) -> list[str]:
+    """
+    Returns the extra arguments Python itself is compiled with in a --web-async mode. Python's replacements for
+    read and poll wait through the browser's JSPI when RENPY_EMSCRIPTEN_JSPI is defined (see the patch
+    emscripten-jspi-syscalls.diff), which only works in a runtime linked for JSPI.
+    """
+
+    check_web_async(mode)
+
+    if mode == "jspi":
+        return ["-DRENPY_EMSCRIPTEN_JSPI"]
+
+    return []
+
+
+def web_python_inputs(mode: str, disabled: Iterable[str] = ()) -> list[str]:
+    """
+    Returns what, besides the source and the patches, decides how Python is compiled for the web: the mode with
+    every argument it stands for, and the modules left out. It goes into the stamp, so a change to any of it
+    compiles Python again.
+    """
+
+    rv = web_mode_stamp(mode).split() + web_configure_args(mode) + web_python_args(mode)
+
+    return rv + ["without-" + i for i in sorted(disabled)]
+
+
+def needs_source_build(stamp_text: str | None, expected: str, completed: bool) -> bool:
+    """
+    Returns whether a Python compiled from source must be compiled again: when the stamp of the installed one,
+    `stamp_text` (None when there is none), is not `expected`, or when the task's completion marker is gone
+    (`completed` is false), as after `rebuild`, `clean --platform`, or a change of the web mode.
+    """
+
+    return (not completed) or stamp_text != expected
+
+
+def web_exception_args(mode: str) -> list[str]:
+    """
+    Returns the arguments that enable C++ exceptions in a --web-async mode, for the libraries that throw them and
+    for the final link. Other code is compiled without them in the asyncify mode, where they cost size and speed.
+    """
+
+    check_web_async(mode)
+
+    if mode == "jspi":
+        return ["-fwasm-exceptions"]
+
+    return ["-fexceptions"]
+
+
+def web_mode_stamp(mode: str) -> str:
+    """
+    Returns the text of the stamp that records that the web libraries are compiled for `mode`.
+    """
+
+    return " ".join([check_web_async(mode)] + web_compile_args(mode)) + "\n"
+
+
+def web_markers_to_invalidate(stamp_text: str | None, mode: str, marker_names: Iterable[str]) -> list[str]:
+    """
+    Returns the names, among the completion markers `marker_names` of tmp/complete, of the web tasks to run again
+    before building for `mode`. `stamp_text` is the content of the mode stamp, or None when there is none, as in
+    a tree built before the stamp existed. When it does not match `mode`, every web task but the compiler's is
+    returned, since each library is compiled differently for each mode.
+    """
+
+    if stamp_text == web_mode_stamp(mode):
+        return []
+
+    rv = []
+
+    for name in marker_names:
+        task, _, scope = name.rpartition(".")
+
+        if scope in ("web", "web-wasm") and task not in WEB_TOOLCHAIN_TASKS:
+            rv.append(name)
+
+    return sorted(rv)
+
+
+def reset_web_mode(stamp: Path, complete: Path, mode: str) -> list[str]:
+    """
+    Makes every web library build again when the stamp file `stamp` does not record `mode`, by removing the
+    completion markers `web_markers_to_invalidate` names from the directory `complete`. Returns the names removed.
+    The stamp is removed before the markers and written after them, so a run interrupted partway starts over.
+    """
+
+    check_web_async(mode)
+
+    stamp_text = stamp.read_text() if stamp.is_file() else None
+    names = [i.name for i in complete.iterdir()] if complete.is_dir() else []
+
+    if stamp_text == web_mode_stamp(mode):
+        return []
+
+    stale = web_markers_to_invalidate(stamp_text, mode, names)
+
+    stamp.unlink(missing_ok=True)
+
+    for name in stale:
+        (complete / name).unlink()
+
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(web_mode_stamp(mode))
+
+    return stale
+
+
+WEB_ASYNC_PLACEHOLDER: str = "@WEB_ASYNC@"
+"""The text in runtime/web/renpy-pre.js that the build replaces with the --web-async mode."""
+
+
+def fill_web_async(script: str, mode: str) -> str:
+    """
+    Returns the text of renpy-pre.js for a runtime built in `mode`, which the page uses to tell whether the
+    browser can run it. Raises PrebuiltError when `script` does not have the placeholder exactly once, since the
+    page would then skip that check.
+    """
+
+    check_web_async(mode)
+
+    if script.count(WEB_ASYNC_PLACEHOLDER) != 1:
+        raise PrebuiltError(f"renpy-pre.js must contain {WEB_ASYNC_PLACEHOLDER} exactly once.")
+
+    return script.replace(WEB_ASYNC_PLACEHOLDER, mode)
+
+
+WEB_ASYNCIFY_FUNCTIONS: tuple[str, ...] = (
+    # Starting the interpreter and running code.
+    "main",
+    "run_mod",
+    "run_eval_code_obj",
+    "_PyRun_AnyFile",
+    "_PyRun_SimpleFile",
+    "_PyRun_String",
+    "pymain_run_module",
+    "PyEval_EvalCode",
+    "builtin_exec",
+    "builtin_eval",
+    # The interpreter loop, and the function of each instruction that the patched tail-calling interpreter has.
+    "_PyEval_EvalFrameDefault",
+    "_PyEval_Vector",
+    "_TAIL_CALL_*",
+    # Calls the instructions make.
+    "_Py_VectorCall_StackRefSteal",
+    "_Py_VectorCallInstrumentation_StackRefSteal",
+    # Calls from C.
+    "PyObject_Call",
+    "PyObject_CallFunction",
+    "PyObject_CallFunctionObjArgs",
+    "PyObject_CallMethod",
+    "PyObject_CallMethodObjArgs",
+    "PyObject_CallNoArgs",
+    "PyObject_CallObject",
+    "PyObject_CallOneArg",
+    "PyObject_Vectorcall",
+    "PyVectorcall_Call",
+    "PyObject_VectorcallDict",
+    "PyObject_VectorcallMethod",
+    "_PyFunction_Vectorcall",
+    "_PyObject_Call",
+    "_PyObject_CallMethod",
+    "_PyObject_CallNoArgsTstate",
+    "_PyObject_VectorcallDictTstate",
+    "_PyObject_VectorcallPrepend",
+    "_PyObject_CallFunctionVa",
+    "_PyObject_Call_Prepend",
+    "_PyObject_MakeTpCall",
+    "_PyVectorcall_Call",
+    "object_vacall",
+    # The kinds of callable.
+    "cfunction_vectorcall_FASTCALL_KEYWORDS",
+    "cfunction_vectorcall_O",
+    "method_vectorcall",
+    "partial_vectorcall",
+    "slot_tp_call",
+    "slot_tp_init",
+    "type_call",
+    # Cython emits this helper once per module; the linker keeps some copies under a numbered name.
+    "__Pyx_CyFunction_Vectorcall_FASTCALL_KEYWORDS*",
+    # Imports.
+    "PyImport_Import",
+    "PyImport_ImportModule",
+    "PyImport_ImportModuleLevelObject",
+    "_PyEval_ImportName",
+    "_PyEval_ImportNameWithImport",
+    "_PyEval_ImportFrom",
+    "builtin___import__",
+    "import_find_and_load_with_name",
+    # Generators.
+    "gen_close",
+    "gen_close_iter",
+    "gen_iternext",
+    "gen_send",
+    "gen_send_ex",
+    "gen_throw",
+    "_gen_throw",
+    # emscripten.sleep, where the game yields.
+    "__pyx_pw_10emscripten_19sleep",
+)
+"""
+The C functions that can be on the stack when the web runtime yields to the browser in the asyncify mode, where
+only these are rewritten so they can unwind and rewind. A yield with any other function on the stack either ends
+the game with "RuntimeError: unreachable" (the function to add is then in the browser console's stack trace, by
+its index in renpy/web/index.html.symbols) or silently continues with wrong state, so a missing function does not
+always show itself. Names may contain "*" wildcards.
+"""
+
+
+def web_asyncify_only(functions: Iterable[str] = WEB_ASYNCIFY_FUNCTIONS) -> list[str]:
+    """
+    Returns the names to give Asyncify for `functions`: each name, and the name binaryen's function pointer cast
+    emulation gives the copy of the function that is called through a pointer. Which of the two a function ends
+    up with depends on how it is called, and the link warns about the one that does not exist.
+    """
+
+    names = list(dict.fromkeys(functions))
+
+    return names + ["byn$fpcast-emu$" + i for i in names]
+
+
+def web_link_args(mode: str, asyncify_only: Iterable[str]) -> list[str]:
+    """
+    Returns the emscripten link arguments that let the web runtime yield to the browser in a --web-async mode.
+    `asyncify_only` lists the functions a yield can pass through, which is all that Asyncify rewrites.
+    """
+
+    check_web_async(mode)
+
+    if mode == "asyncify":
+        names = ",".join(f"'{i}'" for i in asyncify_only)
+
+        return ["-sASYNCIFY=1", "-sASYNCIFY_STACK_SIZE=65535", f"-sASYNCIFY_ONLY=[{names}]"]
+
+    return ["-sJSPI=1"]
 
 
 def check_web_async(mode: str) -> str:

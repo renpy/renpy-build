@@ -24,7 +24,7 @@ def build(c: Context):
 
     if c.platform == "web":
         # Assimp uses exceptions even when probing valid model formats.
-        c.env("CXXFLAGS", "{{CXXFLAGS}} -fexceptions")
+        c.env("CXXFLAGS", "{{CXXFLAGS}} {{ web_exception_flags }}")
 
     c.run("""
         {{ cmake_configure }} {{ cmake_args }}

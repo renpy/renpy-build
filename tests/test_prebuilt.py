@@ -332,7 +332,7 @@ class MigrationTests(unittest.TestCase):
         prebuilt.require_migrated("host", {"linux"})
 
     def test_other_platform_is_refused_with_its_phase(self) -> None:
-        with self.assertRaisesRegex(PrebuiltError, "web.*phase 6"):
+        with self.assertRaisesRegex(PrebuiltError, "web.*a later phase.*Build only: linux"):
             prebuilt.require_migrated("web", {"linux"})
 
     def test_libraries_built_per_target(self) -> None:
@@ -1073,6 +1073,202 @@ class WebTests(unittest.TestCase):
     def test_unknown_mode_is_an_error(self) -> None:
         with self.assertRaisesRegex(PrebuiltError, "JSPI"):
             prebuilt.check_web_async("JSPI")
+
+    def test_only_asyncify_uses_the_tail_calling_interpreter(self) -> None:
+        self.assertEqual(prebuilt.web_configure_args("asyncify"), ["--with-tail-call-interp"])
+        self.assertEqual(prebuilt.web_configure_args("jspi"), [])
+
+    def test_jspi_compiles_without_javascript_exception_support(self) -> None:
+        """JSPI cannot suspend through the JavaScript frames of emscripten's default setjmp and exceptions."""
+
+        self.assertEqual(prebuilt.web_compile_args("jspi"), ["-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm"])
+        self.assertEqual(prebuilt.web_exception_args("jspi"), ["-fwasm-exceptions"])
+        self.assertEqual(prebuilt.web_compile_args("asyncify"), [])
+        self.assertEqual(prebuilt.web_exception_args("asyncify"), ["-fexceptions"])
+
+    def test_link_arguments(self) -> None:
+        self.assertEqual(prebuilt.web_link_args("jspi", ["main", "f"]), ["-sJSPI=1"])
+
+        args = prebuilt.web_link_args("asyncify", ["main", "f"])
+
+        self.assertIn("-sASYNCIFY=1", args)
+        self.assertIn("-sASYNCIFY_ONLY=['main','f']", args)
+        self.assertNotIn("-sJSPI=1", args)
+
+    def test_asyncify_list_names_both_forms_of_each_function(self) -> None:
+        """A function called through a pointer only exists under the name the cast emulation gives its copy."""
+
+        self.assertEqual(
+            prebuilt.web_asyncify_only(["main", "_TAIL_CALL_*", "main"]),
+            ["main", "_TAIL_CALL_*", "byn$fpcast-emu$main", "byn$fpcast-emu$_TAIL_CALL_*"],
+        )
+
+    def test_asyncify_list_covers_the_interpreter(self) -> None:
+        """Without the loop and the per-instruction functions, no Python code could yield."""
+
+        names = prebuilt.web_asyncify_only()
+
+        for name in ["main", "_PyEval_EvalFrameDefault", "byn$fpcast-emu$_TAIL_CALL_*"]:
+            self.assertIn(name, names)
+
+        self.assertIn("-sASYNCIFY_ONLY=[" + ",".join(f"'{i}'" for i in names) + "]", prebuilt.web_link_args("asyncify", names))
+
+    def test_python_waits_through_jspi_only_in_the_jspi_mode(self) -> None:
+        """An Asyncify runtime must not use Python's JSPI read and poll, even in a browser that has JSPI."""
+
+        self.assertEqual(prebuilt.web_python_args("jspi"), ["-DRENPY_EMSCRIPTEN_JSPI"])
+        self.assertEqual(prebuilt.web_python_args("asyncify"), [])
+
+    def test_python_inputs_change_with_everything_that_changes_the_build(self) -> None:
+        jspi = prebuilt.web_python_inputs("jspi", ["_sqlite3"])
+
+        self.assertNotEqual(jspi, prebuilt.web_python_inputs("asyncify", ["_sqlite3"]))
+        self.assertNotEqual(jspi, prebuilt.web_python_inputs("jspi", ["_sqlite3", "_bz2"]))
+        self.assertEqual(jspi, prebuilt.web_python_inputs("jspi", ("_sqlite3",)))
+
+        for argument in ["-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm", "-DRENPY_EMSCRIPTEN_JSPI", "without-_sqlite3"]:
+            self.assertIn(argument, jspi)
+
+        self.assertIn("--with-tail-call-interp", prebuilt.web_python_inputs("asyncify"))
+
+    def test_python_is_compiled_again_without_its_marker_or_with_another_stamp(self) -> None:
+        """`rebuild`, `clean --platform web` and a change of mode remove the marker but leave the stamp."""
+
+        self.assertFalse(prebuilt.needs_source_build("a\n", "a\n", completed=True))
+        self.assertTrue(prebuilt.needs_source_build("a\n", "a\n", completed=False))
+        self.assertTrue(prebuilt.needs_source_build("a\n", "b\n", completed=True))
+        self.assertTrue(prebuilt.needs_source_build(None, "a\n", completed=True))
+
+    def test_every_mode_function_refuses_an_unknown_mode(self) -> None:
+        calls = [
+            lambda: prebuilt.web_configure_args("none"),
+            lambda: prebuilt.web_compile_args("none"),
+            lambda: prebuilt.web_exception_args("none"),
+            lambda: prebuilt.web_link_args("none", []),
+            lambda: prebuilt.web_mode_stamp("none"),
+            lambda: prebuilt.web_python_args("none"),
+            lambda: prebuilt.web_python_inputs("none"),
+            lambda: prebuilt.fill_web_async(prebuilt.WEB_ASYNC_PLACEHOLDER, "none"),
+        ]
+
+        for number, call in enumerate(calls):
+            with self.subTest(call=number), self.assertRaisesRegex(PrebuiltError, "none"):
+                call()
+
+    def test_page_script_is_told_the_mode(self) -> None:
+        script = 'const WEB_ASYNC = "@WEB_ASYNC@";\n'
+
+        self.assertEqual(prebuilt.fill_web_async(script, "jspi"), 'const WEB_ASYNC = "jspi";\n')
+        self.assertEqual(prebuilt.fill_web_async(script, "asyncify"), 'const WEB_ASYNC = "asyncify";\n')
+
+    def test_page_script_without_one_placeholder_is_an_error(self) -> None:
+        """Without the placeholder the page would not check the browser at all."""
+
+        for script in ["", 'a = "@WEB_ASYNC@"; b = "@WEB_ASYNC@";']:
+            with self.subTest(script=script), self.assertRaisesRegex(PrebuiltError, "exactly once"):
+                prebuilt.fill_web_async(script, "jspi")
+
+    def test_shipped_page_script_has_the_placeholder(self) -> None:
+        script = (Path(__file__).parent.parent / "runtime" / "web" / "renpy-pre.js").read_text()
+
+        self.assertIn('const WEB_ASYNC = "jspi";', prebuilt.fill_web_async(script, "jspi"))
+
+
+class WebModeSwitchTests(DirectoryTestCase):
+    """Rebuilding the web libraries when --web-async changes."""
+
+    MARKERS: list[str] = [
+        "build-sdl3.web-wasm",
+        "build_web-python3.web-wasm",
+        "python3_web-pythonlib.web",
+        "emsdk-toolchain.web-wasm",
+        "embuilder-toolchain.web-wasm",
+        "build-sdl3.linux-x86_64",
+        "python3-pythonlib.host",
+    ]
+
+    WEB_LIBRARY_MARKERS: list[str] = ["build-sdl3.web-wasm", "build_web-python3.web-wasm", "python3_web-pythonlib.web"]
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        self.complete = self.directory / "complete"
+        self.complete.mkdir()
+        self.stamp = self.directory / "install" / prebuilt.WEB_MODE_STAMP
+
+        for name in self.MARKERS:
+            (self.complete / name).write_text("")
+
+    def list_markers(self) -> list[str]:
+        """Returns the names of the completion markers that remain."""
+
+        return sorted(i.name for i in self.complete.iterdir())
+
+    def test_matching_stamp_keeps_everything(self) -> None:
+        self.assertEqual(prebuilt.web_markers_to_invalidate(prebuilt.web_mode_stamp("jspi"), "jspi", self.MARKERS), [])
+
+    def test_other_mode_or_no_stamp_rebuilds_web_but_not_the_compiler(self) -> None:
+        for stamp_text in [None, "", prebuilt.web_mode_stamp("asyncify"), "jspi\n"]:
+            with self.subTest(stamp_text=stamp_text):
+                self.assertEqual(
+                    prebuilt.web_markers_to_invalidate(stamp_text, "jspi", self.MARKERS),
+                    sorted(self.WEB_LIBRARY_MARKERS),
+                )
+
+    def test_first_build_removes_markers_and_records_the_mode(self) -> None:
+        """A tree built before the stamp existed has libraries of an unknown mode."""
+
+        removed = prebuilt.reset_web_mode(self.stamp, self.complete, "jspi")
+
+        self.assertEqual(removed, sorted(self.WEB_LIBRARY_MARKERS))
+        self.assertEqual(self.list_markers(), sorted(set(self.MARKERS) - set(self.WEB_LIBRARY_MARKERS)))
+        self.assertEqual(self.stamp.read_text(), prebuilt.web_mode_stamp("jspi"))
+
+    def test_same_mode_again_changes_nothing(self) -> None:
+        prebuilt.reset_web_mode(self.stamp, self.complete, "jspi")
+        (self.complete / "build-sdl3.web-wasm").write_text("")
+
+        self.assertEqual(prebuilt.reset_web_mode(self.stamp, self.complete, "jspi"), [])
+        self.assertIn("build-sdl3.web-wasm", self.list_markers())
+
+    def test_switching_mode_rebuilds(self) -> None:
+        prebuilt.reset_web_mode(self.stamp, self.complete, "jspi")
+        (self.complete / "build-sdl3.web-wasm").write_text("")
+
+        self.assertEqual(prebuilt.reset_web_mode(self.stamp, self.complete, "asyncify"), ["build-sdl3.web-wasm"])
+        self.assertEqual(self.stamp.read_text(), prebuilt.web_mode_stamp("asyncify"))
+
+    def test_interrupted_reset_starts_over(self) -> None:
+        """If removing a marker fails partway, no stamp may remain to say the libraries match the mode."""
+
+        prebuilt.reset_web_mode(self.stamp, self.complete, "jspi")
+
+        for name in self.WEB_LIBRARY_MARKERS:
+            (self.complete / name).write_text("")
+
+        # A directory in place of a marker makes its removal fail.
+        (self.complete / "build-sdl3.web-wasm").unlink()
+        (self.complete / "build-sdl3.web-wasm").mkdir()
+
+        with self.assertRaises(OSError):
+            prebuilt.reset_web_mode(self.stamp, self.complete, "asyncify")
+
+        self.assertFalse(self.stamp.exists())
+
+        (self.complete / "build-sdl3.web-wasm").rmdir()
+        (self.complete / "build-sdl3.web-wasm").write_text("")
+
+        self.assertEqual(prebuilt.reset_web_mode(self.stamp, self.complete, "asyncify"), sorted(self.WEB_LIBRARY_MARKERS))
+
+    def test_missing_complete_directory_only_records_the_mode(self) -> None:
+        self.assertEqual(prebuilt.reset_web_mode(self.stamp, self.directory / "absent", "jspi"), [])
+        self.assertEqual(self.stamp.read_text(), prebuilt.web_mode_stamp("jspi"))
+
+    def test_unknown_mode_changes_nothing(self) -> None:
+        with self.assertRaises(PrebuiltError):
+            prebuilt.reset_web_mode(self.stamp, self.complete, "none")
+
+        self.assertEqual(self.list_markers(), sorted(self.MARKERS))
 
 
 if __name__ == "__main__":

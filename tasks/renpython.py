@@ -582,107 +582,26 @@ def link_web(c: Context):
 
     debug_asyncify = False
 
-    asyncify_only = [
-        "PyEval_EvalCode",
-        "PyImport_Import",
-        "PyImport_ImportModule",
-        "PyImport_ImportModuleLevelObject",
-        "PyObject_Call",
-        "PyObject_CallFunction",
-        "PyObject_CallFunctionObjArgs",
-        "PyObject_CallMethod",
-        "PyObject_CallMethodObjArgs",
-        "PyObject_CallNoArgs",
-        "PyObject_CallObject",
-        "PyObject_CallOneArg",
-        "PyObject_Vectorcall",
-        "PyVectorcall_Call",
-        "_PyEval_EvalFrameDefault",
-        "_PyEval_Vector",
-        "_PyFunction_Vectorcall",
-        "_PyObject_FastCall",
-        "_PyObject_Call",
-        "_PyObject_CallFunction_SizeT",
-        "_PyObject_CallFunctionVa",
-        "_PyObject_CallMethodId",
-        "_PyObject_CallMethodIdObjArgs",
-        "_PyObject_CallMethodIdOneArg",
-        "_PyObject_CallMethod_SizeT",
-        "_PyObject_Call_Prepend",
-        "_PyObject_FastCallDictTstate",
-        "_PyObject_MakeTpCall",
-        "_PyRun_AnyFileObject",
-        "_PyRun_SimpleFileObject",
-        "PyRun_StringFlags",
-        "_PyVectorcall_Call",
-        "__pyx_pw_10emscripten_19sleep",
-        "builtin___import__",
-        "builtin_exec",
-        "builtin_eval",
-        "cfunction_vectorcall_FASTCALL_KEYWORDS",
-        "cfunction_vectorcall_O",
-        "main",
-        "method_vectorcall",
-        "object_vacall",
-        "opfunc_*",
-        "run_mod",
-        "slot_tp_call",
-        "byn$fpcast-emu$_PyFunction_Vectorcall",
-        "byn$fpcast-emu$__pyx_pw_10emscripten_19sleep",
-        "byn$fpcast-emu$builtin___import__",
-        "byn$fpcast-emu$builtin_exec",
-        "byn$fpcast-emu$builtin_eval",
-        "byn$fpcast-emu$cfunction_vectorcall_FASTCALL_KEYWORDS",
-        "byn$fpcast-emu$cfunction_vectorcall_O",
-        "byn$fpcast-emu$method_vectorcall",
-        "byn$fpcast-emu$slot_tp_call",
-        "byn$fpcast-emu$opfunc_*",
-        "__Pyx_CyFunction_Vectorcall_FASTCALL_KEYWORDS",
-        "byn$fpcast-emu$__Pyx_CyFunction_Vectorcall_FASTCALL_KEYWORDS",
-        "partial_vectorcall",
-        "byn$fpcast-emu$partial_vectorcall",
-        "slot_tp_init",
-        "byn$fpcast-emu$slot_tp_init",
-        "type_call",
-        "byn$fpcast-emu$type_call",
-        # async function for ECDSA signing (ecsign.pyx)
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_9validate_private_key",
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_7get_public_key_from_private",
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_5verify_data",
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_3sign_data",
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_1generate_private_key",
-        "byn$fpcast-emu$__pyx_pw_5renpy_6ecsign_11validate_public_key",
-        "__pyx_pw_5renpy_6ecsign_9validate_private_key",
-        "__pyx_pw_5renpy_6ecsign_7get_public_key_from_private",
-        "__pyx_pw_5renpy_6ecsign_5verify_data",
-        "__pyx_pw_5renpy_6ecsign_3sign_data",
-        "__pyx_pw_5renpy_6ecsign_1generate_private_key",
-        "__pyx_pw_5renpy_6ecsign_11validate_public_key",
-        "byn$fpcast-emu$gen_close",
-        "byn$fpcast-emu$gen_close_iter",
-        "byn$fpcast-emu$gen_iternext",
-        "byn$fpcast-emu$gen_send",
-        "byn$fpcast-emu$gen_send_ex",
-        "byn$fpcast-emu$gen_send_ex2",
-        "byn$fpcast-emu$gen_throw",
-        "byn$fpcast-emu$_gen_throw",
-        "gen_close",
-        "gen_close_iter",
-        "gen_iternext",
-        "gen_send",
-        "gen_send_ex",
-        "gen_send_ex2",
-        "gen_throw",
-        "_gen_throw",
-    ]
+    try:
+        async_args = prebuilt.web_link_args(c.args.web_async, prebuilt.web_asyncify_only())
+        pre_js = c.path("{{ runtime }}/web/renpy-pre.js").read_text()
+        pre_js = prebuilt.fill_web_async(pre_js, c.args.web_async)
+    except prebuilt.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
 
-    c.var("asyncify_only", repr(asyncify_only).replace(" ", ""))
+    # The libraries Python's build makes for its own modules, which libpython does not include.
+    python_libraries = sorted(c.path("{{ install }}/lib/{{ pythonver }}-static").glob("*.a"))
 
+    if not python_libraries:
+        raise SystemExit(f"{c.task_name}: {c.expand('{{ install }}/lib/{{ pythonver }}-static')} holds no libraries.")
+
+    # libpng, libjpeg, bzip2 and zlib are emscripten's ports, linked by the -sUSE_ settings in LDFLAGS. Naming
+    # them with -l would pick the default libpng, which can't be linked in a mode with WebAssembly longjmp.
     c.run(
         """
     {{ CXX }} {{ LDFLAGS }}
 
-    -fexceptions
+    {{ web_exception_flags }}
 
     {% if debug_asyncify %}
     -g2 -gsource-map --source-map-base ./
@@ -695,6 +614,9 @@ def link_web(c: Context):
     launcher.o
 
     -l{{ pythonver }}
+    {% for i in python_libraries %}
+    {{ i }}
+    {% endfor %}
 
     -lrenpy
 
@@ -710,8 +632,6 @@ def link_web(c: Context):
     -lavif
     -laom
     -lyuv
-    -ljpeg
-    -lpng
     -lwebp
     -lwebpmux
     -lwebpdemux
@@ -722,8 +642,6 @@ def link_web(c: Context):
     -lfribidi
     -lfreetype
     -llzma
-    -lbz2
-    -lz
     -lm
 
     -lidbfs.js
@@ -736,28 +654,30 @@ def link_web(c: Context):
     --emit-symbol-map
 
     -sFILESYSTEM=1
-    -sEXPORTED_RUNTIME_METHODS=['stackTrace','FS','ccall']
+    -sEXPORTED_RUNTIME_METHODS=['stackTrace','FS','ccall','callMain']
 
-    -sASYNCIFY=1
-    -sASYNCIFY_STACK_SIZE=65535
-    -sASYNCIFY_ONLY="{{ asyncify_only }}"
+    {% for i in async_args %}
+    "{{ i }}"
+    {% endfor %}
     -sINITIAL_MEMORY=192MB
     -sALLOW_MEMORY_GROWTH=1
     -sSTACK_SIZE=1024KB
 
-    -sEXPORTED_FUNCTIONS=['_main']
+    -sEXPORTED_FUNCTIONS=['_main','__PyEM_EMSCRIPTEN_TRAMPOLINE_OFFSET']
 
     -sMINIFY_HTML=0
 
     --shell-file {{ runtime }}/web/shell.html
     """,
         debug_asyncify=debug_asyncify,
+        async_args=async_args,
+        python_libraries=python_libraries,
     )
 
     c.run("""install -d {{ renpy }}/web""")
     c.run("""install renpy.html {{ renpy }}/web/index.html""")
     c.run("""install renpy.html.symbols {{ renpy }}/web/index.html.symbols""")
-    c.run("""install {{ runtime }}/web/renpy-pre.js {{ renpy }}/web/renpy-pre.js""")
+    c.path("{{ renpy }}/web/renpy-pre.js").write_text(pre_js)
     c.run("""install renpy.js {{ renpy }}/web/renpy.js""")
     c.run("""install renpy.wasm {{ renpy }}/web/renpy.wasm""")
     c.run("""install renpy.data {{ renpy }}/web/renpy.data""")

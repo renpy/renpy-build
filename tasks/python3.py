@@ -7,11 +7,6 @@ import tomllib
 import hashlib
 from pathlib import Path
 
-# The versions the platforms that have not been moved to the prebuilt Python were built from.
-version = "3.12.8"
-web_version = "3.12.8"
-
-
 @annotator
 def annotate(c: Context):
     try:
@@ -286,74 +281,104 @@ def ios_headers(c: Context):
     c.copytree(str(headers), "{{ install }}/include/{{ pythonver }}")
 
 
-def common(c: Context):
-    if c.platform == "web":
-        c.var("version", web_version)
-        c.env("CONFIG_SITE", "Tools/wasm/config.site-wasm32-emscripten")
-        c.env("PYTHON_FOR_BUILD", "{{ host }}/web/bin/python3")
-    else:
-        c.var("version", version)
-        c.env("CONFIG_SITE", "config.site")
-        c.env("PYTHON_FOR_BUILD", "{{ host }}/bin/python3")
-
-    c.chdir("Python-{{ version }}")
-
-    if c.platform != "web":
-        with open(c.path("config.site"), "w") as f:
-            f.write("ac_cv_file__dev_ptmx=no\n")
-            f.write("ac_cv_file__dev_ptc=no\n")
-
-
-def common_post(c: Context):
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup.stdlib")
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup")
-
-    c.run("""{{ make }}""")
-
-    c.run("""{{ make }} install""")
-
-    c.copy("{{ host }}/bin/python3", "{{ install }}/bin/hostpython3")
-
-    for i in ["_sysconfigdata__linux_x86_64-linux-gnu.py"]:
-        c.var("i", i)
-
-        c.copy("{{ host }}/lib/{{pythonver}}/{{ i }}", "{{ install }}/lib/{{pythonver}}/{{ i }}")
-
-
-@task(kind="arch", platforms="web")
+@task(kind="arch", platforms="web", always=True)
 def build_web(c: Context):
+    """
+    Compiles Python for the web from python.org's source, as Platforms/emscripten in that source does but without
+    dynamic linking: the extension modules are linked into libpython, and Ren'Py's web runtime links that.
 
-    c.var("version", web_version)
+    How the interpreter is built depends on --web-async (see prebuilt.web_configure_args). This only runs when
+    {{ install }} doesn't hold the Python that would be built now, or when this task's completion marker has
+    been removed to ask for a new build. The stamp, which records the source, the mode
+    and the revision of these steps, is removed first and written last, so an interrupted build or a change of
+    mode starts again from an empty build directory.
+    """
+
+    try:
+        mode = prebuilt_python.check_web_async(c.args.web_async)
+        prebuilt_python.check_versions(prebuilt_python.ARCHIVES.values())
+    except prebuilt_python.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
+
+    record = prebuilt_python.ARCHIVES["source"]
+    stamp = c.path("{{ install }}") / prebuilt_python.WEB_STAMP
+    # The patches are part of what is built, so a changed patch also builds Python again.
+    patches = c.path("{{ patches }}") / ("Python-" + prebuilt_python.PYTHON_VERSION)
+    # The same files Context.patchdir applies.
+    applied = sorted([*patches.glob("*.diff"), *patches.glob("*.patch")])
+    inputs = {i.name: prebuilt_python.hash_file(i) for i in applied}
+
+    wanted = prebuilt_python.web_python_inputs(mode, prebuilt_python.WEB_DISABLED_MODULES)
+    expected = prebuilt_python.source_build_stamp(record, wanted, prebuilt_python.WEB_SOURCE_RECIPE, inputs)
+
+    # The marker is missing after `rebuild`, `clean --platform web` and a change of mode, which all ask for a
+    # new build even when the stamp matches.
+    completed = (c.path("{{ tmp }}/complete") / c.task_name).exists()
+
+    if not prebuilt_python.needs_source_build(prebuilt_python.read_stamp(stamp), expected, completed):
+        return
+
+    c.download(record.url, record.filename, record.sha256)
+
+    stamp.unlink(missing_ok=True)
+
+    # What the previous Python installed, which may be another version or mode.
+    c.rmtree("{{ install }}/include/{{ pythonver }}")
+    c.rmtree("{{ install }}/lib/{{ pythonver }}")
+    c.rmtree("{{ install }}/lib/{{ pythonver }}-static")
+    c.unlink("{{ install }}/lib/lib{{ pythonver }}.a")
 
     c.clean()
-    c.run("tar xaf {{source}}/Python-{{version}}.tar.xz")
+    c.run("tar xaf {{ tmp }}/tars/{{ filename }}", filename=record.filename)
+    c.chdir("Python-" + prebuilt_python.PYTHON_VERSION)
+    c.patchdir("Python-" + prebuilt_python.PYTHON_VERSION)
 
-    common(c)
+    c.env("CONFIG_SITE", "Platforms/emscripten/config.site-wasm32-emscripten")
 
-    c.env("CONFIG_SITE", "Tools/wasm/config.site-wasm32-emscripten")
+    # xz's pkg-config file asks for threads, which would make the link require shared memory.
+    c.env("LIBLZMA_CFLAGS", "-I{{ install }}/include")
+    c.env("LIBLZMA_LIBS", "-L{{ install }}/lib -llzma")
 
-    c.run("""
+    c.var("python_args", " ".join(prebuilt_python.web_python_args(mode)))
+    c.env("CFLAGS", "{{ CFLAGS }} {{ python_args }}")
+
+    c.run(
+        """
         {{configure}} {{ cross_config }}
         --prefix="{{ install }}"
-        --with-emscripten-target=browser
         --with-build-python={{host}}/bin/python3
-        """)
+        --without-pymalloc
+        --disable-shared
+        --disable-ipv6
+        --enable-big-digits=30
+        --disable-test-modules
+        --without-ensurepip
+        {{ mode_args }}
+        """,
+        mode_args=" ".join(prebuilt_python.web_configure_args(mode)),
+    )
 
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup.stdlib")
-    c.generate("{{ source }}/Python-{{ version }}-Setup.stdlib", "Modules/Setup")
-
-    c.run("""{{ make }}""")
-
-    c.run("""python3 {{ root }}/tools/opfunc/opfunc_transform.py Python/ceval.c""")
+    with open(c.path("Modules/Setup.local"), "w") as f:
+        f.write("*disabled*\n")
+        f.write("".join(i + "\n" for i in sorted(prebuilt_python.WEB_DISABLED_MODULES)))
 
     c.run("""{{ make }}""")
     c.run("""{{ make }} install""")
-    c.copy("{{ host }}/bin/python3", "{{ install }}/bin/hostpython3")
 
-    for i in ["ssl.py", "_sysconfigdata__linux_x86_64-linux-gnu.py"]:
-        c.var("i", i)
+    # libpython does not include the libraries Python's build makes for its hash and XML modules. link_web links
+    # every library in this directory.
+    static = c.path("{{ install }}/lib/{{ pythonver }}-static")
+    static.mkdir(parents=True)
 
-        c.copy("{{ host }}/lib/{{pythonver}}/{{ i }}", "{{ install }}/lib/{{pythonver}}/{{ i }}")
+    libraries = sorted(c.path(".").glob("Modules/**/*.a"))
+
+    if not libraries:
+        raise SystemExit(f"{c.task_name}: the Python build made none of the libraries its modules need.")
+
+    for library in libraries:
+        shutil.copy2(library, static / library.name)
+
+    stamp.write_text(expected)
 
 
 def get_uv_lock_requirements(lock_path: str | Path) -> list[str]:

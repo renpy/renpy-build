@@ -102,6 +102,20 @@ The build command can take some options:
 
         Platform("web", "wasm")
 
+`--web-async <mode>`
+    How the web build lets the browser run while the game waits. One of:
+
+    `jspi` (the default)
+        Uses the browser's JavaScript Promise Integration. The result is smaller
+        and faster, but only runs in browsers that support JSPI. In other
+        browsers, the page reports that instead of starting the game.
+
+    `asyncify`
+        Uses emscripten's Asyncify, for browsers that do not support JSPI.
+
+    The web libraries are compiled differently for each mode, so the first build
+    after changing the mode builds all of them again.
+
 
 A second build should be faster than the first, as it will only rebuild
 Ren'Py and other components that are likely to frequently
