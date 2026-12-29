@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <jni.h>
+#include <dlfcn.h>
 #include "android/log.h"
 #include "jniwrapperstuff.h"
 
@@ -102,12 +103,73 @@ static struct _inittab inittab[] = {
 
 /* Python Startup *************************************************************/
 
+/**
+ * Sets RENPY_ANDROID_LIB_DIR to the directory this library was loaded from,
+ * which is the app's native library directory. Python's extension modules
+ * are installed there as libpymod_<module>.so, and sitecustomize.py uses the
+ * variable to find them.
+ *
+ * If the directory can't be determined, this logs the reason and leaves the
+ * variable unset. Importing an extension module then raises
+ * ModuleNotFoundError.
+ */
+static void export_library_directory(void) {
+    Dl_info info;
+    char directory[2048];
+
+    if (!dladdr((void *) export_library_directory, &info) || !info.dli_fname) {
+        LOG("Could not find the native library directory: dladdr failed.");
+        return;
+    }
+
+    const char *slash = strrchr(info.dli_fname, '/');
+
+    if (!slash || slash == info.dli_fname) {
+        LOG("Could not find the native library directory: the library path has no directory.");
+        return;
+    }
+
+    int length = snprintf(directory, sizeof(directory), "%.*s", (int) (slash - info.dli_fname), info.dli_fname);
+
+    if (length < 0 || (size_t) length >= sizeof(directory)) {
+        LOG("Could not find the native library directory: the path is too long.");
+        return;
+    }
+
+    if (setenv("RENPY_ANDROID_LIB_DIR", directory, 1)) {
+        LOG("Could not set RENPY_ANDROID_LIB_DIR.");
+        return;
+    }
+
+    /* The same as setenv_workaround does for its variable. */
+    if (environ_workaround) {
+        setenv_workaround("RENPY_ANDROID_LIB_DIR", directory);
+    }
+}
+
+/**
+ * If `status` is an error, logs it and returns 1. Otherwise, returns 0.
+ */
+static int startup_failed(PyStatus status, const char *what) {
+    if (!PyStatus_Exception(status)) {
+        return 0;
+    }
+
+    LOG(what);
+    LOG(status.err_msg ? status.err_msg : "(no error message)");
+
+    return 1;
+}
+
 int start_python(void) {
     PyPreConfig preconfig;
     PyConfig config;
+    PyStatus status;
 
     PyImport_ExtendInittab(inittab);
     init_librenpy();
+
+    export_library_directory();
 
     char *private = getenv("ANDROID_PRIVATE");
     chdir(private);
@@ -126,7 +188,11 @@ int start_python(void) {
     preconfig.utf8_mode = 1;
     preconfig.use_environment = 0;
 
-    Py_PreInitializeFromBytesArgs(&preconfig, argc, argv);
+    status = Py_PreInitializeFromBytesArgs(&preconfig, argc, argv);
+
+    if (startup_failed(status, "Python could not be preinitialized:")) {
+        return 1;
+    }
 
     PyConfig_InitPythonConfig(&config);
 
@@ -135,8 +201,19 @@ int start_python(void) {
     config.parse_argv = 1;
     config.install_signal_handlers = 1;
 
-    PyConfig_SetBytesArgv(&config, argc, argv);
-    Py_InitializeFromConfig(&config);
+    status = PyConfig_SetBytesArgv(&config, argc, argv);
+
+    if (startup_failed(status, "Python's arguments could not be set:")) {
+        PyConfig_Clear(&config);
+        return 1;
+    }
+
+    status = Py_InitializeFromConfig(&config);
+    PyConfig_Clear(&config);
+
+    if (startup_failed(status, "Python could not be initialized:")) {
+        return 1;
+    }
 
     int rv = Py_RunMain();
 

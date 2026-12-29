@@ -128,6 +128,10 @@ def link_linux(c: Context):
 
 @task(kind="arch", always=True, platforms="android")
 def link_android(c: Context):
+    """
+    Links Ren'Py's library against the shared libpython, and installs both, with the rest of Python's native
+    files, in rapt's jniLibs directory for this ABI.
+    """
 
     c.run("""
     {{ CXX }} {{ LDFLAGS }}
@@ -172,12 +176,7 @@ def link_android(c: Context):
     -lbrotlicommon
     -lfribidi
     -lfreetype
-    -lffi
     -ldl
-    -lssl
-    -lcrypto
-    -llzma
-    -lbz2
     -lz
     -lm
 
@@ -185,13 +184,28 @@ def link_android(c: Context):
     -landroid
     """)
 
-    c.run("install -d {{ jni_unstripped }}")
+    # Python's library, the libraries it loads and the extension modules, under their libpymod_ names. The
+    # copies in the APK are stripped; the originals are kept for symbolicating crashes.
+    pydist = c.path("{{ install }}/pydist")
+    python_files = {i.name: i for i in pydist.iterdir()}
+
+    c.clean("{{ build }}/stripped")
+
+    for name, path in python_files.items():
+        if c.args.nostrip:
+            c.copy(str(path), "{{ build }}/stripped/" + name)
+        else:
+            c.run("{{ STRIP }} --strip-unneeded -o {{ build }}/stripped/{{ name }} {{ path }}", name=name, path=path)
+
+    stripped = {name: c.path("{{ build }}/stripped") / name for name in python_files}
+
+    install_files(c.path("{{ jni_unstripped }}"), python_files)
     c.run("install librenpython.so {{ jni_unstripped }}")
 
     if not c.args.nostrip:
         c.run("""{{ STRIP }} --strip-unneeded librenpython.so""")
 
-    c.run("install -d {{ jniLibs }}")
+    install_files(c.path("{{ jniLibs }}"), stripped)
     c.run("install librenpython.so {{ jniLibs }}")
 
 

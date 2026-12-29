@@ -148,11 +148,16 @@ def clean(args):
                 if marker.name.rpartition(".")[2] in scopes:
                     marker.unlink()
 
+        # The unpacked Python of each target, or the one compiled for it.
+        for scope in scopes:
+            rmtree(tmp / "prebuilt" / scope)
+
         return
 
     rmtree(tmp / "build")
     rmtree(tmp / "complete")
     rmtree(tmp / "host")
+    rmtree(tmp / "prebuilt")
     rmtree(tmp / "source")
 
     for i in tmp.glob("install.*"):

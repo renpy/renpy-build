@@ -136,11 +136,10 @@ def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) ->
 
 # Migration ####################################################################
 
-MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac"})
+MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android"})
 """The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
 
 MIGRATION_PHASES: dict[str, str] = {
-    "android": "phase 4",
     "ios": "phase 5",
     "web": "phase 6",
 }
@@ -165,7 +164,7 @@ def require_migrated(platform: str, migrated: Iterable[str] = MIGRATED) -> None:
 def builds_python_from_source(platform: str, arch: str) -> bool:
     """
     Returns True for the targets that have no prebuilt Python, where CPython and the libraries its extension
-    modules use (OpenSSL, xz, bzip2, libffi, zlib) are still compiled.
+    modules use (OpenSSL, xz, bzip2 and libffi, and on the web zlib) are still compiled.
     """
 
     return platform == "web" or (platform == "android" and arch == "armeabi_v7a")
@@ -181,11 +180,11 @@ def builds_library(library: str, platform: str, arch: str) -> bool:
     if library not in ("openssl", "xz", "bzip2", "libffi", "zlib"):
         raise ValueError(f"Unknown library {library!r}.")
 
+    if library == "zlib":
+        return platform in ("linux", "windows", "web")
+
     if builds_python_from_source(platform, arch):
         return True
-
-    if library == "zlib":
-        return platform in ("linux", "windows")
 
     if library == "libffi":
         # pyobjus uses libffi, and iOS has none.
@@ -400,6 +399,17 @@ def stamp_for(record: Archive, wanted: Iterable[str] = ()) -> str:
     return f"{record.python_version}\n{record.filename}\n{record.sha256}\n{selection}\n"
 
 
+def source_build_stamp(record: Archive, wanted: Iterable[str], recipe: int, inputs: dict[str, str]) -> str:
+    """
+    Returns the text that identifies a Python compiled from the source archive `record`: what `stamp_for` records,
+    the revision `recipe` of the build steps, and `inputs`, which maps the name of each library linked into it to
+    that file's digest. A change to any of them means the compiled files are out of date.
+    """
+
+    lines = [f"recipe {recipe}"] + [f"{name} {digest}" for name, digest in sorted(inputs.items())]
+    return stamp_for(record, wanted) + "\n".join(lines) + "\n"
+
+
 def needs_unpack(stamp_text: str | None, record: Archive, wanted: Iterable[str] = ()) -> bool:
     """
     Returns True when the files recorded by `stamp_text` (None when there is no stamp) are not the ones `record`
@@ -418,7 +428,7 @@ def read_stamp(path: Path) -> str | None:
         return None
 
 
-PYTHON_DEPENDENT_TASKS: frozenset[str] = frozenset({"build-pyobjus", "build_android_v7a-python3"})
+PYTHON_DEPENDENT_TASKS: frozenset[str] = frozenset({"build-pyobjus"})
 """
 The tasks, as "<function>-<module>", that compile against Python's headers and only run once. They have to run
 again when the unpacked Python changes.
@@ -542,6 +552,19 @@ The extension modules shipped on Windows, where most of COMMON_EXTENSIONS, and _
 built into python315.dll.
 """
 
+ANDROID_EXTENSIONS: frozenset[str] = COMMON_EXTENSIONS | {
+    "_hashlib",
+    "_posixsubprocess",
+    "_ssl",
+    "fcntl",
+    "resource",
+    "termios",
+}
+"""
+The extension modules shipped on Android. Python for Android has no _multiprocessing or _posixshmem, and
+_asyncio, pwd and the others built into Linux's libpython, apart from _ssl and _hashlib, are built in here too.
+"""
+
 WANTED_EXTENSIONS: dict[str, frozenset[str]] = {
     # _ssl, _hashlib, _asyncio, _datetime, _contextvars, _opcode, _typing and pwd are built into libpython here.
     "linux-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
@@ -550,13 +573,20 @@ WANTED_EXTENSIONS: dict[str, frozenset[str]] = {
     # As on Linux. _scproxy reads the system proxy settings for urllib.
     "mac-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp", "_scproxy"},
     "mac-arm64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp", "_scproxy"},
+    "android-arm64_v8a": ANDROID_EXTENSIONS,
+    "android-x86_64": ANDROID_EXTENSIONS,
+    # Compiled from source, into the same set of files as the two prebuilt ABIs.
+    "android-armeabi_v7a": ANDROID_EXTENSIONS,
 }
 """The extension module files each target must provide. Modules built into that target's libpython aren't listed."""
 
 
 @dataclass(frozen=True)
 class Layout:
-    """Where the files Ren'Py uses are inside a platform's unpacked archive, relative to its python directory."""
+    """Where the files Ren'Py uses are inside a platform's unpacked archive."""
+
+    root: str
+    """The directory inside the archive that the other paths are relative to."""
 
     include: str
     """The directory of C headers."""
@@ -576,6 +606,7 @@ class Layout:
 
 LAYOUTS: dict[str, Layout] = {
     "linux": Layout(
+        root="python",
         include=f"include/{PYTHON_VER}",
         extensions=f"lib/{PYTHON_VER}/lib-dynload",
         libraries=(f"lib/lib{PYTHON_VER}.so.1.0",),
@@ -583,6 +614,7 @@ LAYOUTS: dict[str, Layout] = {
         link_as=f"lib{PYTHON_VER}.so",
     ),
     "mac": Layout(
+        root="python",
         include=f"include/{PYTHON_VER}",
         extensions=f"lib/{PYTHON_VER}/lib-dynload",
         libraries=(f"lib/lib{PYTHON_VER}.dylib",),
@@ -590,6 +622,7 @@ LAYOUTS: dict[str, Layout] = {
         link_as=f"lib{PYTHON_VER}.dylib",
     ),
     "windows": Layout(
+        root="python",
         include="include",
         extensions="DLLs",
         libraries=(
@@ -604,8 +637,39 @@ LAYOUTS: dict[str, Layout] = {
         link=f"libs/python{PYC_VER}.lib",
         link_as=f"python{PYC_VER}.lib",
     ),
+    "android": Layout(
+        root="prefix",
+        include=f"include/{PYTHON_VER}",
+        extensions=f"lib/{PYTHON_VER}/lib-dynload",
+        libraries=(
+            f"lib/lib{PYTHON_VER}.so",
+            # python.org's OpenSSL, renamed so that it can't be taken for the system's. Loaded by _ssl and _hashlib.
+            "lib/libcrypto_python.so",
+            "lib/libssl_python.so",
+        ),
+        link=f"lib/lib{PYTHON_VER}.so",
+        link_as=f"lib{PYTHON_VER}.so",
+    ),
+    # Ren'Py's own build of Python, installed with the same layout. OpenSSL is linked statically into its modules.
+    "android-armeabi_v7a": Layout(
+        root="prefix",
+        include=f"include/{PYTHON_VER}",
+        extensions=f"lib/{PYTHON_VER}/lib-dynload",
+        libraries=(f"lib/lib{PYTHON_VER}.so",),
+        link=f"lib/lib{PYTHON_VER}.so",
+        link_as=f"lib{PYTHON_VER}.so",
+    ),
 }
-"""The layout of the python-build-standalone archive of each desktop platform."""
+"""
+The layout of each platform's Python: the python-build-standalone archives on desktop, and python.org's package
+on Android. An entry for a single target ("<platform>-<arch>") takes precedence over its platform's.
+"""
+
+
+def layout_for(platform: str, arch: str) -> Layout:
+    """Returns the layout of the Python used for a target."""
+
+    return LAYOUTS.get(f"{platform}-{arch}") or LAYOUTS[platform]
 
 
 MAC_MIN_OS: dict[str, str] = {"x86_64": "10.15", "arm64": "11.0"}
@@ -719,6 +783,57 @@ def android_module_name(filename: str) -> str | None:
         return filename[len(ANDROID_MODULE_PREFIX) : -len(".so")] or None
 
     return None
+
+
+def android_install_names(files: Iterable[str]) -> dict[str, str]:
+    """
+    Maps each of `files`, the names of the Python files to ship for an Android ABI, to the name it is installed
+    under: extension modules get their libpymod_ name, and libraries keep their own. Raises PrebuiltError if a
+    file would not be extracted from the APK, or if two files would get the same name.
+    """
+
+    rv: dict[str, str] = {}
+    taken: dict[str, str] = {}
+
+    for filename in sorted(files):
+        module = extension_name(filename)
+        installed = android_lib_name(module) if module is not None else filename
+
+        if not (installed.startswith("lib") and installed.endswith(".so")):
+            raise PrebuiltError(f"Android would not extract {filename} from an APK: its name is not lib*.so.")
+
+        if installed in taken:
+            raise PrebuiltError(f"{filename} and {taken[installed]} would both be installed as {installed}.")
+
+        taken[installed] = filename
+        rv[filename] = installed
+
+    return rv
+
+
+ANDROID_SOURCE_RECIPE: int = 1
+"""
+The revision of the steps that compile Python for armeabi-v7a (build_android_from_source in tasks/python3.py).
+Increase it when those steps change, so that existing build trees compile it again.
+"""
+
+ANDROID_SOURCE_INPUTS: tuple[str, ...] = (
+    "lib/libssl.a",
+    "lib/libcrypto.a",
+    "lib/libffi.a",
+    "lib/liblzma.a",
+    "lib/libbz2.a",
+)
+"""The static libraries, relative to the install directory, that are linked into the armeabi-v7a Python's modules."""
+
+ANDROID_PAGE_SIZE: int = 16384
+"""The largest page size of Android devices, which every LOAD segment of a 64-bit library must be aligned to."""
+
+ANDROID_16K_ARCHS: frozenset[str] = frozenset({"arm64_v8a", "x86_64"})
+"""The Android ABIs that run on devices with 16 KB pages. 32-bit ABIs only run with 4 KB pages."""
+
+ANDROID_API_LEVEL: int = 24
+"""The lowest Android API level the build targets, which is what python.org's Android packages need."""
 
 
 def check_load_alignment(readelf_output: str, minimum: int, name: str) -> None:

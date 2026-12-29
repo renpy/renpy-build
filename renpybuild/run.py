@@ -7,6 +7,7 @@ import sysconfig
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
+from . import prebuilt
 from .context import Context
 
 # This caches the results of emsdk_environment.
@@ -89,6 +90,7 @@ def llvm(c, bin="", prefix="", suffix="-22", clang_args="", use_ld=True):
 
 
 def android_llvm(c, arch):
+    # The API level is also in the three ANDROID_PLATFORM settings below and rapt's minSdkVersion.
 
     if arch == "armv7a":
         eabi = "eabi"
@@ -98,7 +100,7 @@ def android_llvm(c, arch):
     llvm(
         c,
         bin="{{cross}}/{{ndk_version}}/toolchains/llvm/prebuilt/linux-x86_64/bin",
-        prefix=f"{arch}-linux-android{eabi}21-",
+        prefix=f"{arch}-linux-android{eabi}{prebuilt.ANDROID_API_LEVEL}-",
         suffix="",
         clang_args="",
         use_ld=False,
@@ -285,7 +287,7 @@ def build_environment(c):
         c.var("android_abi", "x86_64")
         c.var(
             "cmake_args",
-            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-21 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
+            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-24 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
         )
 
     elif (c.platform == "android") and (c.arch == "arm64_v8a"):
@@ -299,7 +301,7 @@ def build_environment(c):
         c.var("android_abi", "arm64-v8a")
         c.var(
             "cmake_args",
-            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-21 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
+            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-24 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
         )
 
     elif (c.platform == "android") and (c.arch == "armeabi_v7a"):
@@ -313,7 +315,7 @@ def build_environment(c):
         c.var("android_abi", "armeabi-v7a")
         c.var(
             "cmake_args",
-            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-21 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
+            "-DCMAKE_FIND_ROOT_PATH={{ install }} -DCMAKE_TOOLCHAIN_FILE={{cross}}/{{ndk_version}}/build/cmake/android.toolchain.cmake -DANDROID_ABI={{ android_abi }} -DANDROID_PLATFORM=android-24 -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF",
         )
 
     elif (c.platform == "mac") and (c.arch == "x86_64"):

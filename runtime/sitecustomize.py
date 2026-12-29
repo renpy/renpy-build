@@ -27,6 +27,65 @@ import os
 RENPY_PLATFORM = os.environ.get("RENPY_PLATFORM", "unknown-unknown")
 PY_RENPY_PLATFORM = "py3-" + RENPY_PLATFORM
 
+# Extension modules on Android #################################################
+
+ANDROID_MODULE_PREFIX = "libpymod_"
+"""
+The prefix of extension modules in an Android app's native library directory. Android only extracts files named
+lib*.so from an APK. This is a copy of the name in renpybuild/prebuilt.py, which can't be imported here.
+"""
+
+
+def android_lib_name(module):
+    """Returns the file name the extension module `module` is installed under on Android."""
+
+    return ANDROID_MODULE_PREFIX + module + ".so"
+
+
+class AndroidExtensionFinder:
+    """
+    A meta path finder for the standard library's extension modules on Android, which are in the app's native
+    library directory, `directory`, as libpymod_<module>.so rather than in a directory on sys.path.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def find_spec(self, fullname, path=None, target=None):
+        """Returns the spec of the top-level extension module `fullname`, or None if no file holds it."""
+
+        from importlib.machinery import ExtensionFileLoader, ModuleSpec
+
+        if "." in fullname:
+            return None
+
+        filename = os.path.join(self.directory, android_lib_name(fullname))
+
+        if not os.path.isfile(filename):
+            return None
+
+        spec = ModuleSpec(fullname, ExtensionFileLoader(fullname, filename), origin=filename)
+        spec.has_location = True
+        return spec
+
+    def invalidate_caches(self):
+        """Does nothing: each lookup checks the directory."""
+
+
+def install_android_finder(directory):
+    """
+    Makes the extension modules in `directory` importable. It is None when the Android runtime could not
+    determine the directory; nothing is installed then, and importing one of them raises ModuleNotFoundError.
+    """
+
+    if directory:
+        sys.meta_path.append(AndroidExtensionFinder(directory))
+
+
+# This comes before anything below that could import an extension module.
+if RENPY_PLATFORM.startswith("android-"):
+    install_android_finder(os.environ.get("RENPY_ANDROID_LIB_DIR"))
+
 # Look for a better Python executable to set sys.executable to. ################
 
 base = os.path.dirname(sys.executable)

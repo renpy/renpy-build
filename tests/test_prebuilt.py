@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import argparse
 import dataclasses
 import hashlib
@@ -331,8 +332,8 @@ class MigrationTests(unittest.TestCase):
         prebuilt.require_migrated("host", {"linux"})
 
     def test_other_platform_is_refused_with_its_phase(self) -> None:
-        with self.assertRaisesRegex(PrebuiltError, "android.*phase 4"):
-            prebuilt.require_migrated("android", {"linux"})
+        with self.assertRaisesRegex(PrebuiltError, "ios.*phase 5"):
+            prebuilt.require_migrated("ios", {"linux"})
 
     def test_libraries_built_per_target(self) -> None:
         cases = [
@@ -340,6 +341,10 @@ class MigrationTests(unittest.TestCase):
             ("zlib", "windows", "x86_64", True),
             ("zlib", "mac", "arm64", False),
             ("zlib", "android", "arm64_v8a", False),
+            # Android has a zlib of its own, which the Python built from source uses too.
+            ("zlib", "android", "armeabi_v7a", False),
+            ("zlib", "web", "wasm", True),
+            ("libffi", "android", "armeabi_v7a", True),
             ("openssl", "linux", "x86_64", False),
             ("openssl", "android", "armeabi_v7a", True),
             ("openssl", "android", "x86_64", False),
@@ -372,7 +377,11 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("lib/libffi.a", ios)
         self.assertIn("lib/libz.a", ios)
 
-        self.assertEqual(prebuilt.obsolete_library_files("android", "armeabi_v7a", migrated={"android"}), [])
+        # The ABI whose Python is built from source keeps everything but zlib, which Android supplies.
+        self.assertEqual(
+            prebuilt.obsolete_library_files("android", "armeabi_v7a", migrated={"android"}),
+            sorted(prebuilt.LIBRARY_FILES["zlib"]),
+        )
         self.assertEqual(prebuilt.obsolete_library_files("web", "wasm", migrated={"web"}), [])
 
     def test_nothing_is_obsolete_before_a_platform_is_migrated(self) -> None:
@@ -417,18 +426,28 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(prebuilt.dependents_to_rebuild("mac", "arm64", [], markers), [])
         self.assertEqual(prebuilt.dependents_to_rebuild("ios", "arm64", ["lib/libz.a"], markers, migrated={"mac"}), [])
 
-    def test_every_desktop_target_has_a_layout(self) -> None:
-        """Each target with a list of wanted extensions is unpacked through its platform's layout."""
+    def test_every_target_has_a_layout(self) -> None:
+        """Each target with a list of wanted extensions has a layout, and an archive unless it is built from source."""
 
         for target in prebuilt.WANTED_EXTENSIONS:
             platform, arch = target.split("-", 1)
 
             with self.subTest(target):
-                self.assertIn(target, prebuilt.ARCHIVES)
-                self.assertIn(platform, prebuilt.LAYOUTS)
+                self.assertEqual(target not in prebuilt.ARCHIVES, prebuilt.builds_python_from_source(platform, arch))
+                self.assertIsInstance(prebuilt.layout_for(platform, arch), prebuilt.Layout)
 
                 if platform == "mac":
                     self.assertIn(arch, prebuilt.MAC_MIN_OS)
+
+    def test_layout_of_a_single_target_takes_precedence(self) -> None:
+        """The Android ABI built from source ships no separate OpenSSL; the prebuilt ABIs do."""
+
+        prebuilt_abi = prebuilt.layout_for("android", "arm64_v8a")
+        source_abi = prebuilt.layout_for("android", "armeabi_v7a")
+
+        self.assertIn("lib/libssl_python.so", prebuilt_abi.libraries)
+        self.assertEqual(source_abi.libraries, ("lib/libpython3.15.so",))
+        self.assertIs(prebuilt.layout_for("linux", "aarch64"), prebuilt.LAYOUTS["linux"])
 
     def test_unknown_library_is_an_error(self) -> None:
         with self.assertRaises(ValueError):
@@ -443,15 +462,12 @@ class InvalidationTests(DirectoryTestCase):
             "build-pyobjus.mac-arm64",
             "build-pyobjus.mac-x86_64",
             "build-zlib.mac-arm64",
-            "build_android_v7a-python3.android-armeabi_v7a",
+            "build-libpng.android-armeabi_v7a",
             "unpack-pyobjus.mac-arm64",
         ]
 
         self.assertEqual(prebuilt.markers_to_invalidate("mac-arm64", markers), ["build-pyobjus.mac-arm64"])
-        self.assertEqual(
-            prebuilt.markers_to_invalidate("android-armeabi_v7a", markers),
-            ["build_android_v7a-python3.android-armeabi_v7a"],
-        )
+        self.assertEqual(prebuilt.markers_to_invalidate("android-armeabi_v7a", markers), [])
         self.assertEqual(prebuilt.markers_to_invalidate("linux-x86_64", markers), [])
 
     def test_swap_replaces_the_whole_directory(self) -> None:
@@ -756,6 +772,67 @@ class AndroidTests(unittest.TestCase):
         for name in ["libpython3.15.so", "librenpython.so", "libpymod_.so", "libpymod_zlib.so.1"]:
             with self.subTest(name):
                 self.assertIsNone(prebuilt.android_module_name(name))
+
+    def test_source_build_is_redone_when_what_it_is_made_from_changes(self) -> None:
+        """The compiled Python is current only for the same source, modules, build steps and static libraries."""
+
+        record = prebuilt.ARCHIVES["source"]
+        inputs = {"lib/libssl.a": "aa", "lib/libffi.a": "bb"}
+        stamp = prebuilt.source_build_stamp(record, ["zlib", "_ssl"], 1, inputs)
+
+        self.assertEqual(stamp, prebuilt.source_build_stamp(record, ["_ssl", "zlib"], 1, dict(reversed(inputs.items()))))
+        self.assertTrue(stamp.startswith(prebuilt.stamp_for(record, ["zlib", "_ssl"])))
+
+        self.assertNotEqual(stamp, prebuilt.source_build_stamp(record, ["zlib", "_ssl"], 2, inputs))
+        self.assertNotEqual(stamp, prebuilt.source_build_stamp(record, ["zlib"], 1, inputs))
+        self.assertNotEqual(
+            stamp, prebuilt.source_build_stamp(record, ["zlib", "_ssl"], 1, {**inputs, "lib/libssl.a": "cc"})
+        )
+        self.assertNotEqual(
+            stamp, prebuilt.source_build_stamp(prebuilt.ARCHIVES["linux-x86_64"], ["zlib", "_ssl"], 1, inputs)
+        )
+
+        # A stamp written by a plain unpack, or none at all, is never current.
+        self.assertNotEqual(stamp, prebuilt.stamp_for(record, ["zlib", "_ssl"]))
+
+    def test_install_names_rename_only_the_modules(self) -> None:
+        """Extension modules get names Android extracts from an APK; libraries keep theirs."""
+
+        names = prebuilt.android_install_names([
+            "zlib.cpython-315-aarch64-linux-android.so",
+            "_ssl.cpython-315-aarch64-linux-android.so",
+            "libpython3.15.so",
+            "libssl_python.so",
+        ])
+
+        self.assertEqual(
+            names,
+            {
+                "zlib.cpython-315-aarch64-linux-android.so": "libpymod_zlib.so",
+                "_ssl.cpython-315-aarch64-linux-android.so": "libpymod__ssl.so",
+                "libpython3.15.so": "libpython3.15.so",
+                "libssl_python.so": "libssl_python.so",
+            },
+        )
+
+    def test_a_file_android_would_not_extract_is_refused(self) -> None:
+        for name in ["cacert.pem", "python3.15.so", "libsqlite3.so.0"]:
+            with self.subTest(name):
+                with self.assertRaisesRegex(PrebuiltError, re.escape(name)):
+                    prebuilt.android_install_names(["libpython3.15.so", name])
+
+    def test_two_files_with_one_install_name_are_refused(self) -> None:
+        """A library that already has a module's install name would be overwritten by that module."""
+
+        with self.assertRaisesRegex(PrebuiltError, "libpymod_zlib.so"):
+            prebuilt.android_install_names(["zlib.cpython-315-aarch64-linux-android.so", "libpymod_zlib.so"])
+
+    def test_every_abi_ships_the_same_modules(self) -> None:
+        """The ABI built from source must not fall behind the prebuilt ones, which share one standard library."""
+
+        wanted = {prebuilt.WANTED_EXTENSIONS["android-" + arch] for arch in ("arm64_v8a", "x86_64", "armeabi_v7a")}
+        self.assertEqual(len(wanted), 1)
+        self.assertLessEqual({"_ssl", "_hashlib", "_ctypes", "zlib"}, set(wanted.pop()))
 
     READELF = """
 Program Headers:

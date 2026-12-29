@@ -58,23 +58,27 @@ def install_files(directory: Path, files: dict[str, Path]):
         partial.replace(directory / name)
 
 
-@task(kind="arch", platforms="linux,windows,mac", always=True)
+@task(kind="arch", platforms="linux,windows,mac,android", always=True)
 def prebuilt(c: Context):
     """
-    Unpacks the prebuilt Python for this target, and puts what Ren'Py builds against and ships in {{ install }}:
-    the headers in include/{{ pythonver }}, the library to link against in lib, and the files to ship beside
-    Ren'Py's own binaries (the shared libpython, the libraries it loads and the selected extension modules) in
-    pydist.
+    Provides the Python for this target (a prebuilt archive, or on Android's armeabi-v7a a build from source with
+    the same layout) and puts what Ren'Py builds against and ships in {{ install }}: the headers in
+    include/{{ pythonver }}, the library to link against in lib, and the files to ship beside Ren'Py's own
+    binaries (the shared libpython, the libraries it loads and the selected extension modules) in pydist, under
+    the names they are installed with.
     """
 
     target = f"{c.platform}-{c.arch}"
     wanted = prebuilt_python.WANTED_EXTENSIONS[target]
-    layout = prebuilt_python.LAYOUTS[c.platform]
+    layout = prebuilt_python.layout_for(c.platform, c.arch)
     unpacked = c.path("{{ tmp }}/prebuilt/" + target)
 
-    c.unpack_prebuilt(target, unpacked, wanted, on_change=lambda: invalidate_python_dependents(c, target))
+    if prebuilt_python.builds_python_from_source(c.platform, c.arch):
+        build_android_from_source(c, target, unpacked, wanted)
+    else:
+        c.unpack_prebuilt(target, unpacked, wanted, on_change=lambda: invalidate_python_dependents(c, target))
 
-    python = unpacked / "python"
+    python = unpacked / layout.root
     extensions = python / layout.extensions
 
     try:
@@ -87,8 +91,23 @@ def prebuilt(c: Context):
     for library in layout.libraries:
         files[Path(library).name] = python / library
 
+    link = Path(layout.link).name
+
     if c.platform == "mac":
         check_mac_min_os(c, files)
+
+    if c.platform == "android":
+        if c.arch in prebuilt_python.ANDROID_16K_ARCHS:
+            check_android_alignment(c, files)
+
+        # Android only extracts files named lib*.so from an APK, so the extension modules are renamed.
+        try:
+            names = prebuilt_python.android_install_names(files)
+        except prebuilt_python.PrebuiltError as e:
+            raise SystemExit(f"{c.task_name}: {e}")
+
+        files = {names[name]: path for name, path in files.items()}
+        link = names[link]
 
     # These directories are rebuilt on every run, so they always match what is unpacked.
     c.copytree(str(python / layout.include), "{{ install }}/include/{{ pythonver }}")
@@ -101,13 +120,96 @@ def prebuilt(c: Context):
     install_files(c.path("{{ install }}/pydist"), files)
 
     # What -l{{ pythonver }}, or on Windows the import library's path, finds when linking.
-    link = Path(layout.link).name
     c.run("install -d {{ install }}/lib")
 
     if link in files:
         c.run("ln -sfn ../pydist/{{ link }} {{ install }}/lib/{{ link_as }}", link=link, link_as=layout.link_as)
     else:
         c.copy(str(python / layout.link), "{{ install }}/lib/" + layout.link_as)
+
+
+def build_android_from_source(c: Context, target: str, dest: Path, wanted: frozenset[str]):
+    """
+    Compiles Python for an Android ABI that python.org publishes no package for, and installs it in `dest`/prefix
+    with the layout of those packages. OpenSSL, libffi, xz and bzip2 are Ren'Py's static builds, linked into the
+    extension modules that use them; zlib is Android's own libz.so.
+
+    This only runs when `dest` doesn't hold what would be built now: its stamp, which also records the revision
+    of these steps and the digests of those static libraries, is removed first and written last, so an
+    interrupted build is started again from an empty build directory.
+    """
+
+    record = prebuilt_python.ARCHIVES["source"]
+    stamp = dest / "python-prebuilt.stamp"
+
+    try:
+        prebuilt_python.check_versions(prebuilt_python.ARCHIVES.values())
+    except prebuilt_python.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
+
+    inputs = {i: prebuilt_python.hash_file(c.path("{{ install }}") / i) for i in prebuilt_python.ANDROID_SOURCE_INPUTS}
+    expected = prebuilt_python.source_build_stamp(record, wanted, prebuilt_python.ANDROID_SOURCE_RECIPE, inputs)
+
+    if prebuilt_python.read_stamp(stamp) == expected:
+        return
+
+    c.download(record.url, record.filename, record.sha256)
+
+    stamp.unlink(missing_ok=True)
+
+    if dest.exists():
+        shutil.rmtree(dest)
+
+    c.clean()
+    c.run("tar xaf {{ tmp }}/tars/{{ filename }}", filename=record.filename)
+    c.chdir("Python-" + prebuilt_python.PYTHON_VERSION)
+
+    with open(c.path("config.site"), "w") as f:
+        f.write("ac_cv_file__dev_ptmx=no\n")
+        f.write("ac_cv_file__dev_ptc=no\n")
+
+    c.env("CONFIG_SITE", "config.site")
+
+    # As Platforms/Android/android-env.sh in the Python source does for this ABI.
+    c.env("CFLAGS", "{{ CFLAGS }} -march=armv7-a -mthumb")
+    c.env("LDFLAGS", "{{ LDFLAGS }} -Wl,--build-id=sha1 -Wl,--no-undefined -lm")
+
+    # The static OpenSSL refers to its own global symbols with relocations that 32-bit ARM only allows in a
+    # shared library when those references are bound inside it.
+    c.env("LDFLAGS", "{{ LDFLAGS }} -Wl,-Bsymbolic")
+
+    c.run("""
+        {{configure}} --host=arm-linux-androideabi --build=x86_64-pc-linux-gnu
+        --prefix="{{ prefix }}"
+        --enable-shared
+        --without-static-libpython
+        --enable-ipv6
+        --disable-test-modules
+        --with-build-python={{host}}/bin/python3
+        --with-openssl={{ install }}
+        --without-ensurepip
+        """, prefix=dest / "prefix")
+
+    c.run("""{{ make }}""")
+    c.run("""{{ make }} install""")
+
+    invalidate_python_dependents(c, target)
+    stamp.write_text(expected)
+
+
+def check_android_alignment(c: Context, files: dict[str, Path]):
+    """
+    Stops the build if one of `files`, the libraries to ship for this ABI, could not be loaded on a device with
+    16 KB pages.
+    """
+
+    for name, path in sorted(files.items()):
+        output = c.run("{{ READELF }} -lW {{ path }}", path=path, capture=True)
+
+        try:
+            prebuilt_python.check_load_alignment(output, prebuilt_python.ANDROID_PAGE_SIZE, name)
+        except prebuilt_python.PrebuiltError as e:
+            raise SystemExit(f"{c.task_name}: {e}")
 
 
 def check_mac_min_os(c: Context, files: dict[str, Path]):
@@ -127,7 +229,7 @@ def check_mac_min_os(c: Context, files: dict[str, Path]):
             raise SystemExit(f"{c.task_name}: {e}")
 
 
-@task(kind="arch", platforms="android,ios")
+@task(kind="arch", platforms="ios")
 def unpack(c: Context):
     c.clean()
 
@@ -217,25 +319,6 @@ def build_ios(c: Context):
         --with-build-python={{host}}/bin/python3
         --with-ensurepip=no
     """)
-
-    common_post(c)
-
-
-@task(kind="arch", platforms="android")
-def build_android(c: Context):
-    common(c)
-
-    with open(c.path("config.site"), "a") as f:
-        f.write("ac_cv_little_endian_double=yes\n")
-        f.write("ac_cv_header_langinfo_h=no\n")
-
-    c.run("""
-        {{configure}} {{ cross_config }}
-        --prefix="{{ install }}"
-        --enable-ipv6
-        --with-build-python={{host}}/bin/python3
-        --with-ensurepip=no
-        """)
 
     common_post(c)
 
