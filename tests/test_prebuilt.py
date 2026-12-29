@@ -324,16 +324,8 @@ class VersionTests(unittest.TestCase):
                 self.assertIn(record.python_version, record.filename)
 
 
-class MigrationTests(unittest.TestCase):
-    """Which platforms may be built, and which libraries are still compiled for a target."""
-
-    def test_migrated_and_host_platforms_pass(self) -> None:
-        prebuilt.require_migrated("linux", {"linux"})
-        prebuilt.require_migrated("host", {"linux"})
-
-    def test_other_platform_is_refused_with_its_phase(self) -> None:
-        with self.assertRaisesRegex(PrebuiltError, "web.*a later phase.*Build only: linux"):
-            prebuilt.require_migrated("web", {"linux"})
+class LibraryTests(unittest.TestCase):
+    """Which libraries are still compiled for a target, and what their removal from the others takes with it."""
 
     def test_libraries_built_per_target(self) -> None:
         cases = [
@@ -373,22 +365,16 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("lib/libz.a", linux)
         self.assertNotIn("include/zlib.h", linux)
 
-        ios = prebuilt.obsolete_library_files("ios", "arm64", migrated={"ios"})
+        ios = prebuilt.obsolete_library_files("ios", "arm64")
         self.assertNotIn("lib/libffi.a", ios)
         self.assertIn("lib/libz.a", ios)
 
         # The ABI whose Python is built from source keeps everything but zlib, which Android supplies.
         self.assertEqual(
-            prebuilt.obsolete_library_files("android", "armeabi_v7a", migrated={"android"}),
+            prebuilt.obsolete_library_files("android", "armeabi_v7a"),
             sorted(prebuilt.LIBRARY_FILES["zlib"]),
         )
-        self.assertEqual(prebuilt.obsolete_library_files("web", "wasm", migrated={"web"}), [])
-
-    def test_nothing_is_obsolete_before_a_platform_is_migrated(self) -> None:
-        """A platform still on its old build keeps every library that build installed."""
-
-        self.assertEqual(prebuilt.obsolete_library_files("ios", "arm64", migrated={"linux"}), [])
-        self.assertNotEqual(prebuilt.obsolete_library_files("ios", "arm64", migrated={"ios"}), [])
+        self.assertEqual(prebuilt.obsolete_library_files("web", "wasm"), [])
 
     def test_dependents_are_rebuilt_when_their_library_is_removed(self) -> None:
         """Removing a library reruns, for that target only, the tasks of the modules configured against it."""
@@ -419,12 +405,11 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(prebuilt.dependents_to_rebuild("mac", "arm64", ["lib/libssl.a"], markers), [])
 
     def test_dependents_are_left_alone_once_the_library_is_gone(self) -> None:
-        """Nothing is rebuilt on later builds, or on a platform that still uses its old build."""
+        """Nothing is rebuilt on later builds."""
 
         markers = ["build-freetype.mac-arm64", "build-libpng.mac-arm64", "build-libpng.ios-arm64"]
 
         self.assertEqual(prebuilt.dependents_to_rebuild("mac", "arm64", [], markers), [])
-        self.assertEqual(prebuilt.dependents_to_rebuild("ios", "arm64", ["lib/libz.a"], markers, migrated={"mac"}), [])
 
     def test_every_target_has_a_layout(self) -> None:
         """Each target with a list of wanted extensions has a layout, and an archive unless it is built from source."""

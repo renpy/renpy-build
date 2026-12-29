@@ -27,12 +27,11 @@ sudo tmp/llvm.sh $LLVM_MAJOR
 # Install all build and runtime dependencies in one command.
 #   git build-essential ccache ... : build tools
 #   llvm-22 clang-22 : needed to compile for many platforms
-#   python3-dev python3-pip python3-venv : python build deps
-#   curl : to install python2 pip
+#   python3-dev python3-pip python3-venv : Python for the build's own tools
+#   curl : downloads
 #   python3-jinja2 : needed by renpy-build itself
 #   debootstrap : needed by sysroot
 #   libgmp-dev libmpfr-dev libmpc-dev : needed by gcc
-#   libssl-dev libbz2-dev liblzma-dev : needed by hostpython
 #   bc : needed by brotli
 #   ninja-build : needed for meson and cmake
 #   libassimp-dev libavcodec-dev ... : OS deps required by Ren'Py
@@ -44,7 +43,6 @@ sudo apt-get install --no-install-recommends -y \
     python3-jinja2 \
     debootstrap \
     libgmp-dev libmpfr-dev libmpc-dev \
-    libssl-dev libbz2-dev liblzma-dev \
     bc \
     cmake ninja-build \
     libassimp-dev \

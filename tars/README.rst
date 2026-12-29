@@ -2,7 +2,8 @@ Tars
 ====
 
 This directory is for source files too big (or too poorly licensed) to go
-into github. Right now, it needs:
+into github. Python is not among them: the build downloads the Python
+archives it needs into ``tmp/tars/`` by itself. Right now, this directory needs:
 
 Xcode
 -----

@@ -134,30 +134,6 @@ def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) ->
         raise PrebuiltError(f"These Python archives are not version {version}: {', '.join(sorted(wrong))}.")
 
 
-# Migration ####################################################################
-
-MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac", "android", "ios", "web"})
-"""The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
-
-MIGRATION_PHASES: dict[str, str] = {}
-
-
-def require_migrated(platform: str, migrated: Iterable[str] = MIGRATED) -> None:
-    """
-    Raises PrebuiltError when `platform` has not been moved to Python 3.15 yet, so that a build never mixes two
-    Python versions. The "host" platform is always allowed.
-    """
-
-    if platform == "host" or platform in migrated:
-        return
-
-    phase = MIGRATION_PHASES.get(platform, "a later phase")
-    raise PrebuiltError(
-        f"The {platform} platform has not been moved to Python {PYTHON_VERSION} yet ({phase} of the prebuilt "
-        f"Python work). Build only: {', '.join(sorted(migrated))}."
-    )
-
-
 def builds_python_from_source(platform: str, arch: str) -> bool:
     """
     Returns True for the targets that have no prebuilt Python, where CPython and the libraries its extension
@@ -210,17 +186,12 @@ LIBRARY_FILES: dict[str, tuple[str, ...]] = {
 """What Ren'Py's build of each library installs for linking, relative to a target's install directory."""
 
 
-def obsolete_library_files(platform: str, arch: str, migrated: Iterable[str] = MIGRATED) -> list[str]:
+def obsolete_library_files(platform: str, arch: str) -> list[str]:
     """
     Returns the paths, relative to a target's install directory, of the libraries and headers that builds from
     before the prebuilt Python left there and that this target no longer builds. Left in place, they would be
     linked in place of the platform's own library, or satisfy a dependency that a clean build doesn't have.
-
-    Nothing is obsolete on a platform outside `migrated`: its old build is still the only one there is.
     """
-
-    if platform not in migrated:
-        return []
 
     return sorted(
         path
@@ -246,7 +217,6 @@ def dependents_to_rebuild(
     arch: str,
     present: Iterable[str],
     marker_names: Iterable[str],
-    migrated: Iterable[str] = MIGRATED,
 ) -> list[str]:
     """
     Returns the names, among the completion markers `marker_names` of tmp/complete, of the tasks to run again for
@@ -258,7 +228,7 @@ def dependents_to_rebuild(
     """
 
     present = set(present)
-    obsolete = set(obsolete_library_files(platform, arch, migrated))
+    obsolete = set(obsolete_library_files(platform, arch))
     modules: set[str] = set()
 
     for library, paths in LIBRARY_FILES.items():

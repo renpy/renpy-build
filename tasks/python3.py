@@ -9,11 +9,6 @@ from pathlib import Path
 
 @annotator
 def annotate(c: Context):
-    try:
-        prebuilt_python.require_migrated(c.platform)
-    except prebuilt_python.PrebuiltError as e:
-        raise SystemExit(str(e))
-
     c.var("pythonver", prebuilt_python.PYTHON_VER)
     c.var("pycver", prebuilt_python.PYC_VER)
 

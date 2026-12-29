@@ -121,6 +121,15 @@ A second build should be faster than the first, as it will only rebuild
 Ren'Py and other components that are likely to frequently
 change.
 
+Run only one build in a checkout at a time. Builds share ``tmp/`` and the
+``renpy/`` outputs without locking, so two at once corrupt each other.
+
+Python itself is not compiled, except for the web and for 32-bit ARM Android,
+which have no prebuilt binaries and are built from the python.org source. The
+build downloads Python 3.15 into ``tmp/tars/`` (python-build-standalone for
+Linux, Windows and macOS, python.org for Android, iOS and the source) and
+checks each file against a pinned sha256. If a download fails, the error names the file to fetch by hand.
+
 Cleaning
 --------
 
