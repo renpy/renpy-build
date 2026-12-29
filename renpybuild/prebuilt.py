@@ -136,12 +136,10 @@ def check_versions(records: Iterable[Archive], version: str = PYTHON_VERSION) ->
 
 # Migration ####################################################################
 
-MIGRATED: frozenset[str] = frozenset({"linux"})
+MIGRATED: frozenset[str] = frozenset({"linux", "windows", "mac"})
 """The platforms that have been moved to the prebuilt Python. The others can't be built until their phase lands."""
 
 MIGRATION_PHASES: dict[str, str] = {
-    "windows": "phase 3",
-    "mac": "phase 3",
     "android": "phase 4",
     "ios": "phase 5",
     "web": "phase 6",
@@ -194,6 +192,92 @@ def builds_library(library: str, platform: str, arch: str) -> bool:
         return platform == "ios"
 
     return False
+
+
+LIBRARY_FILES: dict[str, tuple[str, ...]] = {
+    "zlib": ("lib/libz.a", "lib/pkgconfig/zlib.pc", "include/zlib.h", "include/zconf.h"),
+    "libffi": ("lib/libffi.a", "lib/libffi.la", "lib/pkgconfig/libffi.pc", "include/ffi.h", "include/ffitarget.h"),
+    "openssl": (
+        "lib/libssl.a",
+        "lib/libcrypto.a",
+        "lib/pkgconfig/libssl.pc",
+        "lib/pkgconfig/libcrypto.pc",
+        "lib/pkgconfig/openssl.pc",
+        "lib/cmake/OpenSSL",
+        "lib/engines-3",
+        "lib/ossl-modules",
+        "include/openssl",
+    ),
+    "xz": ("lib/liblzma.a", "lib/liblzma.la", "lib/pkgconfig/liblzma.pc", "include/lzma.h", "include/lzma"),
+    "bzip2": ("lib/libbz2.a", "include/bzlib.h"),
+}
+"""What Ren'Py's build of each library installs for linking, relative to a target's install directory."""
+
+
+def obsolete_library_files(platform: str, arch: str, migrated: Iterable[str] = MIGRATED) -> list[str]:
+    """
+    Returns the paths, relative to a target's install directory, of the libraries and headers that builds from
+    before the prebuilt Python left there and that this target no longer builds. Left in place, they would be
+    linked in place of the platform's own library, or satisfy a dependency that a clean build doesn't have.
+
+    Nothing is obsolete on a platform outside `migrated`: its old build is still the only one there is.
+    """
+
+    if platform not in migrated:
+        return []
+
+    return sorted(
+        path
+        for library, paths in LIBRARY_FILES.items()
+        if not builds_library(library, platform, arch)
+        for path in paths
+    )
+
+
+LIBRARY_DEPENDENTS: dict[str, frozenset[str]] = {
+    "zlib": frozenset({"libpng", "sdl3_image", "ffmpeg", "assimp", "freetype", "freetypehb", "harfbuzz"}),
+    # FreeType found bzip2 on its own before it was configured without it, and the other two are built on FreeType.
+    "bzip2": frozenset({"freetype", "freetypehb", "harfbuzz"}),
+}
+"""
+The task modules that were configured against Ren'Py's build of each library, and so have to be built again for a
+target when that build is taken away from it. (What uses Python's headers is in PYTHON_DEPENDENT_TASKS.)
+"""
+
+
+def dependents_to_rebuild(
+    platform: str,
+    arch: str,
+    present: Iterable[str],
+    marker_names: Iterable[str],
+    migrated: Iterable[str] = MIGRATED,
+) -> list[str]:
+    """
+    Returns the names, among the completion markers `marker_names` of tmp/complete, of the tasks to run again for
+    this target because a library they were configured against is about to be removed from it. `present` holds
+    the paths from `obsolete_library_files` that still exist; a library with none left was removed by an earlier
+    build, which also dealt with its dependents. Marker names have the form "<function>-<module>.<scope>".
+
+    The caller must delete these markers before it deletes the files, so that an interrupted run repeats both.
+    """
+
+    present = set(present)
+    obsolete = set(obsolete_library_files(platform, arch, migrated))
+    modules: set[str] = set()
+
+    for library, paths in LIBRARY_FILES.items():
+        if present & obsolete & set(paths):
+            modules |= LIBRARY_DEPENDENTS.get(library, frozenset())
+
+    rv = []
+
+    for name in marker_names:
+        task, _, scope = name.rpartition(".")
+
+        if scope == f"{platform}-{arch}" and task.rpartition("-")[2] in modules:
+            rv.append(name)
+
+    return sorted(rv)
 
 
 # Downloading ##################################################################
@@ -436,12 +520,103 @@ POSIX_EXTENSIONS: frozenset[str] = frozenset({
     "termios",
 })
 
+WINDOWS_EXTENSIONS: frozenset[str] = frozenset({
+    "_asyncio",
+    "_bz2",
+    "_ctypes",
+    "_elementtree",
+    "_hashlib",
+    "_lzma",
+    "_multiprocessing",
+    "_overlapped",
+    "_queue",
+    "_socket",
+    "_ssl",
+    "_zoneinfo",
+    "pyexpat",
+    "select",
+    "unicodedata",
+})
+"""
+The extension modules shipped on Windows, where most of COMMON_EXTENSIONS, and _winapi, msvcrt and winreg, are
+built into python315.dll.
+"""
+
 WANTED_EXTENSIONS: dict[str, frozenset[str]] = {
     # _ssl, _hashlib, _asyncio, _datetime, _contextvars, _opcode, _typing and pwd are built into libpython here.
     "linux-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
     "linux-aarch64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp"},
+    "windows-x86_64": WINDOWS_EXTENSIONS,
+    # As on Linux. _scproxy reads the system proxy settings for urllib.
+    "mac-x86_64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp", "_scproxy"},
+    "mac-arm64": COMMON_EXTENSIONS | POSIX_EXTENSIONS | {"grp", "_scproxy"},
 }
 """The extension module files each target must provide. Modules built into that target's libpython aren't listed."""
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Where the files Ren'Py uses are inside a platform's unpacked archive, relative to its python directory."""
+
+    include: str
+    """The directory of C headers."""
+
+    extensions: str
+    """The directory of extension modules."""
+
+    libraries: tuple[str, ...]
+    """The shared libraries that ship beside Ren'Py's own: libpython and what it and the extensions load."""
+
+    link: str
+    """The file Ren'Py's library is linked against to use libpython."""
+
+    link_as: str
+    """The name that file gets in the target's install/lib directory, where the linker looks for it."""
+
+
+LAYOUTS: dict[str, Layout] = {
+    "linux": Layout(
+        include=f"include/{PYTHON_VER}",
+        extensions=f"lib/{PYTHON_VER}/lib-dynload",
+        libraries=(f"lib/lib{PYTHON_VER}.so.1.0",),
+        link=f"lib/lib{PYTHON_VER}.so.1.0",
+        link_as=f"lib{PYTHON_VER}.so",
+    ),
+    "mac": Layout(
+        include=f"include/{PYTHON_VER}",
+        extensions=f"lib/{PYTHON_VER}/lib-dynload",
+        libraries=(f"lib/lib{PYTHON_VER}.dylib",),
+        link=f"lib/lib{PYTHON_VER}.dylib",
+        link_as=f"lib{PYTHON_VER}.dylib",
+    ),
+    "windows": Layout(
+        include="include",
+        extensions="DLLs",
+        libraries=(
+            f"python{PYC_VER}.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            # Loaded by _ssl and _hashlib, and by _ctypes.
+            "DLLs/libcrypto-3-x64.dll",
+            "DLLs/libssl-3-x64.dll",
+            "DLLs/libffi-8.dll",
+        ),
+        link=f"libs/python{PYC_VER}.lib",
+        link_as=f"python{PYC_VER}.lib",
+    ),
+}
+"""The layout of the python-build-standalone archive of each desktop platform."""
+
+
+MAC_MIN_OS: dict[str, str] = {"x86_64": "10.15", "arm64": "11.0"}
+"""The oldest macOS each architecture's binaries may require, which is what python-build-standalone supports."""
+
+
+MAC_SLICE_STAMP: str = "renpython-prebuilt.stamp"
+"""
+The file in a macOS architecture's install/mac directory that records the Python its files were built from. It is
+removed before that architecture's Python files or Ren'Py binaries are replaced and written once both are done.
+"""
 
 
 def extension_name(filename: str) -> str | None:

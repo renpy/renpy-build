@@ -1,6 +1,8 @@
 from renpybuild.context import Context
 from renpybuild.task import task
 
+from renpybuild import prebuilt
+
 from .python3 import install_files
 
 
@@ -15,8 +17,8 @@ def build(c: Context):
     c.run("""
     {{ CC }} {{ CFLAGS }}
 
-    -DPLATFORM=\\"{{ c.platform }}\\"
-    -DARCH=\\"{{ c.arch }}\\"
+    -DRENPY_PLATFORM_NAME=\\"{{ c.platform }}\\"
+    -DRENPY_ARCH_NAME=\\"{{ c.arch }}\\"
     -DPYTHONVER=\\"{{ pythonver }}\\"
     -DPYCVER=\\"{{ pycver }}\\"
     -D{{ c.platform|upper }}
@@ -32,8 +34,8 @@ def build_android(c: Context):
     c.run("""
     {{ CC }} {{ CFLAGS }}
 
-    -DPLATFORM=\\"{{ c.platform }}\\"
-    -DARCH=\\"{{ c.arch }}\\"
+    -DRENPY_PLATFORM_NAME=\\"{{ c.platform }}\\"
+    -DRENPY_ARCH_NAME=\\"{{ c.arch }}\\"
     -DPYTHONVER=\\"{{ pythonver }}\\"
     -DPYCVER=\\"{{ pycver }}\\"
 
@@ -195,6 +197,16 @@ def link_android(c: Context):
 
 @task(kind="arch", always=True, platforms="mac")
 def link_mac(c: Context):
+    """
+    Links this architecture's library and launchers and puts them in {{ install }}/mac, with a stamp naming the
+    Python they were linked against. The stamp is removed first (the prebuilt task already removes it before it
+    replaces the Python files) and written last, so that lipo_mac only merges a slice whose Python files and link
+    are both from the current Python.
+    """
+
+    target = f"{c.platform}-{c.arch}"
+    stamp = c.path("{{ install }}/mac") / prebuilt.MAC_SLICE_STAMP
+    stamp.unlink(missing_ok=True)
 
     c.run("""
     {{ CXX }} {{ LDFLAGS }}
@@ -202,6 +214,8 @@ def link_mac(c: Context):
     -static-libstdc++
     -o librenpython.dylib
     -install_name @executable_path/librenpython.dylib
+    -Wl,-rpath,@executable_path
+    -Wl,-rpath,@loader_path
     -v
     librenpython.o
 
@@ -233,10 +247,6 @@ def link_mac(c: Context):
     -lfribidi
     -lfreetype
     -lffi
-    -lssl
-    -lcrypto
-    -llzma
-    -lbz2
     -lz
     -lm
 
@@ -264,6 +274,7 @@ def link_mac(c: Context):
     {{ runtime }}/renpython_posix.c
 
     librenpython.dylib
+    -Wl,-rpath,@executable_path
     """)
 
     c.run("""
@@ -272,6 +283,7 @@ def link_mac(c: Context):
     {{ runtime }}/launcher_posix.c
 
     librenpython.dylib
+    -Wl,-rpath,@executable_path
     """)
 
     # Striping breaks the code signatures on arm64 mac, so don't strip there.
@@ -284,9 +296,42 @@ def link_mac(c: Context):
     c.run("""install python {{ install }}/mac/pythonw""")
     c.run("""install renpy {{ install }}/mac/renpy""")
 
+    stamp.write_text(prebuilt.stamp_for(prebuilt.ARCHIVES[target], prebuilt.WANTED_EXTENSIONS[target]))
+
 
 @task(kind="platform", platforms="mac", always=True)
 def lipo_mac(c: Context):
+    """
+    Merges the two architectures' libraries, launchers, libpython and extension modules into universal files, and
+    installs them in {{ dlpa }} and the app bundle. Both architectures must have been linked against the current
+    Python and hold the same Python files, or the universal files would mix Python versions or lack an
+    architecture.
+    """
+
+    slices = {}
+
+    for arch in ("x86_64", "arm64"):
+        target = "mac-" + arch
+        install = c.path("{{ tmp }}/install." + target)
+        stamp = prebuilt.read_stamp(install / "mac" / prebuilt.MAC_SLICE_STAMP)
+
+        if prebuilt.needs_unpack(stamp, prebuilt.ARCHIVES[target], prebuilt.WANTED_EXTENSIONS[target]):
+            raise SystemExit(
+                f"{c.task_name}: {target} has not been built against the current Python. "
+                "Build both macOS architectures."
+            )
+
+        pydist = install / "pydist"
+
+        if not pydist.is_dir():
+            raise SystemExit(f"{c.task_name}: {target} has no Python files. Build both macOS architectures.")
+
+        slices[arch] = [i.name for i in pydist.iterdir()]
+
+    try:
+        python_files = prebuilt.pair_for_lipo(slices["x86_64"], slices["arm64"])
+    except prebuilt.PrebuiltError as e:
+        raise SystemExit(f"{c.task_name}: {e}")
 
     c.var("ac", "{{ renpy }}/renpy.app/Contents")
     c.var("acm", "{{ renpy }}/renpy.app/Contents/MacOS")
@@ -298,21 +343,29 @@ def lipo_mac(c: Context):
     c.run("""install {{ runtime }}/Info.plist {{ ac }}""")
     c.run("""install {{ runtime }}/icon.icns {{ ac }}/Resources""")
 
-    def lipo(fn):
+    def lipo(fn, directory="mac"):
         c.var("fn", fn)
+        c.var("directory", directory)
         c.run("""
             {{ lipo }} -create
-            -output {{ dlpa }}/{{ fn }}
-            {{tmp}}/install.mac-x86_64/mac/{{fn}}
-            {{tmp}}/install.mac-arm64/mac/{{fn}}
+            -output {{ build }}/universal/{{ fn }}
+            {{tmp}}/install.mac-x86_64/{{ directory }}/{{fn}}
+            {{tmp}}/install.mac-arm64/{{ directory }}/{{fn}}
             """)
 
-        c.run("install {{ dlpa }}/{{ fn }} {{ acm }}/{{ fn }}")
+    c.clean("{{ build }}/universal")
 
-    lipo("librenpython.dylib")
-    lipo("python")
-    lipo("pythonw")
-    lipo("renpy")
+    for fn in ("librenpython.dylib", "python", "pythonw", "renpy"):
+        lipo(fn)
+
+    for fn in python_files:
+        lipo(fn, "pydist")
+
+    universal = c.path("{{ build }}/universal")
+    files = {i.name: i for i in universal.iterdir()}
+
+    install_files(c.path("{{ dlpa }}"), files)
+    install_files(c.path("{{ acm }}"), files)
 
 
 def fix_pe(c: Context, fn):
@@ -343,6 +396,8 @@ pe.OPTIONAL_HEADER.SizeOfStackReserve=0x800000
 pe.write(fn)
 """)
 
+    # pefile is one of the packages installed for the host Python.
+    c.env("PYTHONPATH", "{{ host }}/renpy-site")
     c.run("""{{ hostpython }} fix_pe.py """ + fn)
 
 
@@ -360,7 +415,7 @@ def link_windows(c: Context):
 
     -lfribidi
 
-    {{install}}/lib/lib{{ pythonver }}.dll.a
+    {{install}}/lib/python{{ pycver }}.lib
 
     -lassimp
     {{cross}}/llvm-mingw/{{host_platform}}/lib/libunwind.a
@@ -387,11 +442,6 @@ def link_windows(c: Context):
     -lbrotlidec
     -lbrotlicommon
     -lfreetype
-    -lffi
-    -lssl
-    -lcrypto
-    -llzma
-    -lbz2
     -lbcrypt
     -lz
     -lm
@@ -429,7 +479,7 @@ def link_windows(c: Context):
         c.var("expansion", expansion)
         c.run("""
         {{ CC }} {{ CDFLAGS }} {{ LDFLAGS }}
-        -DPLATFORM=\\"{{ c.platform }}\\" -DARCH=\\"{{ c.arch }}\\"
+        -DRENPY_PLATFORM_NAME=\\"{{ c.platform }}\\" -DRENPY_ARCH_NAME=\\"{{ c.arch }}\\"
         {{ expansion }}
         {{ runtime }}/windows.c
         renpy_resources.o
@@ -437,21 +487,19 @@ def link_windows(c: Context):
         -Wl,--delayload=librenpython.dll
         """)
 
-    c.run("""install -m 755 {{install}}/bin/lib{{ pythonver }}.dll lib{{ pythonver }}.dll""")
-
     if not c.args.nostrip:
-        c.run(
-            """{{ STRIP }} --strip-unneeded lib{{ pythonver }}.dll librenpython.dll python.exe pythonw.exe renpy.exe"""
-        )
+        c.run("""{{ STRIP }} --strip-unneeded librenpython.dll python.exe pythonw.exe renpy.exe""")
         c.run("""{{ STRIP }} -R .reloc python.exe pythonw.exe renpy.exe""")
 
     fix_pe(c, "python.exe")
     fix_pe(c, "pythonw.exe")
     fix_pe(c, "renpy.exe")
 
-    c.run("""install -d {{ dlpa }}""")
+    # Python's DLL, the DLLs it loads, and the extension modules. They are already stripped, and are signed.
+    pydist = c.path("{{ install }}/pydist")
+    install_files(c.path("{{ dlpa }}"), {i.name: i for i in pydist.iterdir()})
+
     c.run("""install librenpython.dll python.exe pythonw.exe {{ dlpa }}""")
-    c.run("""install lib{{ pythonver }}.dll {{ dlpa }}""")
     c.run("""install renpy.exe {{ dlpa }}/renpy.exe""")
 
     if c.arch == "x86_64":
@@ -484,8 +532,8 @@ def build_web(c: Context):
     c.run("""
     {{ CC }} {{ CFLAGS }}
 
-    -DPLATFORM=\\"{{ c.platform }}\\"
-    -DARCH=\\"{{ c.arch }}\\"
+    -DRENPY_PLATFORM_NAME=\\"{{ c.platform }}\\"
+    -DRENPY_ARCH_NAME=\\"{{ c.arch }}\\"
     -DPYTHONVER=\\"{{ pythonver }}\\"
     -DPYCVER=\\"{{ pycver }}\\"
     -D{{ c.platform|upper }}
@@ -497,8 +545,8 @@ def build_web(c: Context):
     c.run("""
     {{ CC }} {{ CFLAGS }}
 
-    -DPLATFORM=\\"{{ c.platform }}\\"
-    -DARCH=\\"{{ c.arch }}\\"
+    -DRENPY_PLATFORM_NAME=\\"{{ c.platform }}\\"
+    -DRENPY_ARCH_NAME=\\"{{ c.arch }}\\"
     -DPYTHONVER=\\"{{ pythonver }}\\"
     -DPYCVER=\\"{{ pycver }}\\"
     -D{{ c.platform|upper }}

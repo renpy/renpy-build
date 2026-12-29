@@ -122,7 +122,7 @@ int setup_dll_directory(void) {
     if (!file_exists(dll_path)) {
         free(dll_path);
 
-        runtime_dir = join(exe_dir, "lib\\py3-" PLATFORM "-" ARCH);
+        runtime_dir = join(exe_dir, "lib\\py3-" RENPY_PLATFORM_NAME "-" RENPY_ARCH_NAME);
         dll_path = runtime_dir ? join(runtime_dir, "librenpython.dll") : NULL;
         if (dll_path == NULL) {
             error = RENPY_ERR_NO_MEMORY;

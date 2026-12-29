@@ -319,12 +319,13 @@ def build_environment(c):
     elif (c.platform == "mac") and (c.arch == "x86_64"):
         llvm(
             c,
-            clang_args="-target x86_64-apple-darwin14 --sysroot {{cross}}/sdk",
+            clang_args="-target x86_64-apple-darwin19 --sysroot {{cross}}/sdk",
         )
 
-        c.env("MACOSX_DEPLOYMENT_TARGET", "10.10")
-        c.env("CFLAGS", "{{ CFLAGS }} -mmacos-version-min=10.10")
-        c.env("LDFLAGS", "{{ LDFLAGS }} -mmacos-version-min=10.10")
+        # The oldest macOS the prebuilt Python runs on. See MAC_MIN_OS in prebuilt.py.
+        c.env("MACOSX_DEPLOYMENT_TARGET", "10.15")
+        c.env("CFLAGS", "{{ CFLAGS }} -mmacos-version-min=10.15")
+        c.env("LDFLAGS", "{{ LDFLAGS }} -mmacos-version-min=10.15")
 
         c.var("cmake_system_name", "Darwin")
         c.var("cmake_system_processor", "x86_64")

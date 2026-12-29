@@ -9,7 +9,6 @@ from pathlib import Path
 
 # The versions the platforms that have not been moved to the prebuilt Python were built from.
 version = "3.12.8"
-win_version = "3.12.7"
 web_version = "3.12.8"
 
 
@@ -59,43 +58,76 @@ def install_files(directory: Path, files: dict[str, Path]):
         partial.replace(directory / name)
 
 
-@task(kind="arch", platforms="linux", always=True)
+@task(kind="arch", platforms="linux,windows,mac", always=True)
 def prebuilt(c: Context):
     """
     Unpacks the prebuilt Python for this target, and puts what Ren'Py builds against and ships in {{ install }}:
-    the headers in include/{{ pythonver }}, a libpython to link against in lib, and the files to ship beside
-    Ren'Py's own binaries (the shared libpython and the selected extension modules) in pydist.
+    the headers in include/{{ pythonver }}, the library to link against in lib, and the files to ship beside
+    Ren'Py's own binaries (the shared libpython, the libraries it loads and the selected extension modules) in
+    pydist.
     """
 
     target = f"{c.platform}-{c.arch}"
     wanted = prebuilt_python.WANTED_EXTENSIONS[target]
+    layout = prebuilt_python.LAYOUTS[c.platform]
     unpacked = c.path("{{ tmp }}/prebuilt/" + target)
 
     c.unpack_prebuilt(target, unpacked, wanted, on_change=lambda: invalidate_python_dependents(c, target))
 
     python = unpacked / "python"
-    dynload = python / "lib" / c.expand("{{ pythonver }}") / "lib-dynload"
-    soname = c.expand("lib{{ pythonver }}.so.1.0")
+    extensions = python / layout.extensions
 
     try:
-        modules = prebuilt_python.select_extensions([i.name for i in dynload.iterdir()], wanted)
+        modules = prebuilt_python.select_extensions([i.name for i in extensions.iterdir()], wanted)
     except prebuilt_python.PrebuiltError as e:
         raise SystemExit(f"{c.task_name}: {e}")
 
-    files = {name: dynload / name for name in modules}
-    files[soname] = python / "lib" / soname
+    files = {name: extensions / name for name in modules}
+
+    for library in layout.libraries:
+        files[Path(library).name] = python / library
+
+    if c.platform == "mac":
+        check_mac_min_os(c, files)
 
     # These directories are rebuilt on every run, so they always match what is unpacked.
-    c.copytree(str(python / "include" / c.expand("{{ pythonver }}")), "{{ install }}/include/{{ pythonver }}")
+    c.copytree(str(python / layout.include), "{{ install }}/include/{{ pythonver }}")
+
+    # On macOS, the record that this architecture is ready to merge goes before its Python files are replaced.
+    # link_mac writes it again.
+    (c.path("{{ install }}/mac") / prebuilt_python.MAC_SLICE_STAMP).unlink(missing_ok=True)
 
     c.rmtree("{{ install }}/pydist")
     install_files(c.path("{{ install }}/pydist"), files)
 
+    # What -l{{ pythonver }}, or on Windows the import library's path, finds when linking.
+    link = Path(layout.link).name
     c.run("install -d {{ install }}/lib")
-    c.run("ln -sfn ../pydist/{{ soname }} {{ install }}/lib/lib{{ pythonver }}.so", soname=soname)
+
+    if link in files:
+        c.run("ln -sfn ../pydist/{{ link }} {{ install }}/lib/{{ link_as }}", link=link, link_as=layout.link_as)
+    else:
+        c.copy(str(python / layout.link), "{{ install }}/lib/" + layout.link_as)
 
 
-@task(kind="arch", platforms="mac,android,ios")
+def check_mac_min_os(c: Context, files: dict[str, Path]):
+    """
+    Stops the build if one of `files`, the Mach-O files to ship for this architecture, needs a newer macOS than
+    Ren'Py supports on it.
+    """
+
+    limit = prebuilt_python.MAC_MIN_OS[c.arch]
+
+    for name, path in sorted(files.items()):
+        output = c.run("{{ otool }} -l {{ path }}", path=path, capture=True)
+
+        try:
+            prebuilt_python.check_min_os(output, limit, name)
+        except prebuilt_python.PrebuiltError as e:
+            raise SystemExit(f"{c.task_name}: {e}")
+
+
+@task(kind="arch", platforms="android,ios")
 def unpack(c: Context):
     c.clean()
 
@@ -103,20 +135,7 @@ def unpack(c: Context):
     c.run("tar xaf {{source}}/Python-{{version}}.tar.xz")
 
 
-@task(kind="arch", platforms="windows")
-def unpack_windows(c: Context):
-    c.clean()
-    c.var("version", win_version)
-
-    if (c.root / "unpacked" / "cpython-mingw").exists():
-        c.var("repo", "{{ c.root }}/unpacked/cpython-mingw")
-    else:
-        c.var("repo", "https://github.com/msys2-contrib/cpython-mingw")
-
-    c.clone("{{ repo }}", "--branch mingw-v{{ version }}")
-
-
-@task(kind="arch", platforms="mac,ios")
+@task(kind="arch", platforms="ios")
 def patch_posix(c: Context):
     c.var("version", version)
 
@@ -143,17 +162,6 @@ def patch_ios(c: Context):
     c.run("cython _scproxy.pyx")
 
 
-@task(kind="arch", platforms="windows")
-def patch_windows(c: Context):
-    c.var("version", win_version)
-
-    c.chdir("cpython-mingw")
-    c.patch("Python-{{ version }}/single-dllmain.diff")
-    c.patch("Python-{{ version }}/no-af-hyperv.diff")
-
-    c.run(""" autoreconf -vfi """)
-
-
 def common(c: Context):
     if c.platform == "web":
         c.var("version", web_version)
@@ -164,10 +172,7 @@ def common(c: Context):
         c.env("CONFIG_SITE", "config.site")
         c.env("PYTHON_FOR_BUILD", "{{ host }}/bin/python3")
 
-    if c.platform == "windows":
-        c.chdir("cpython-mingw")
-    else:
-        c.chdir("Python-{{ version }}")
+    c.chdir("Python-{{ version }}")
 
     if c.platform != "web":
         with open(c.path("config.site"), "w") as f:
@@ -189,22 +194,6 @@ def common_post(c: Context):
         c.var("i", i)
 
         c.copy("{{ host }}/lib/{{pythonver}}/{{ i }}", "{{ install }}/lib/{{pythonver}}/{{ i }}")
-
-
-@task(kind="arch", platforms="mac")
-def build_posix(c: Context):
-
-    common(c)
-
-    c.run("""
-        {{configure}} {{ cross_config }}
-        --prefix="{{ install }}"
-        --enable-ipv6
-        --with-build-python={{host}}/bin/python3
-        --with-ensurepip=no
-        """)
-
-    common_post(c)
 
 
 @task(kind="arch", platforms="ios")
@@ -247,33 +236,6 @@ def build_android(c: Context):
         --with-build-python={{host}}/bin/python3
         --with-ensurepip=no
         """)
-
-    common_post(c)
-
-
-@task(kind="arch", platforms="windows")
-def build_windows(c: Context):
-    common(c)
-
-    c.env("MSYSTEM", "MINGW")
-    c.env("CFLAGS", "{{ CFLAGS }} ")
-
-    with open(c.path("config.site"), "a") as f:
-        f.write("ac_cv_func_mktime=yes")
-
-    # Force a recompile.
-    with open(c.path("Modules/timemodule.c"), "a") as f:
-        f.write("/* MKTIME FIX */\n")
-
-    c.env("CFLAGS", "{{ CFLAGS }} -Wno-implicit-function-declaration")
-
-    c.run("""
-          {{configure}} {{ cross_config }}
-          --enable-shared
-          --prefix="{{ install }}"
-          --with-build-python={{host}}/bin/python3
-          --with-ensurepip=no
-    """)
 
     common_post(c)
 

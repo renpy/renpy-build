@@ -153,8 +153,9 @@ static void initialize_runtime(int isolated, int argc, char **argv) {
     }
 
     init_librenpy();
+    // The macros are not called PLATFORM and ARCH because Python's Windows pyconfig.h defines PLATFORM.
     if (!getenv("RENPY_PLATFORM")) {
-        putenv("RENPY_PLATFORM=" PLATFORM "-" ARCH);
+        putenv("RENPY_PLATFORM=" RENPY_PLATFORM_NAME "-" RENPY_ARCH_NAME);
     }
 
     check_status(PyConfig_SetBytesString(&runtime.config, &runtime.config.program_name, argv0));
@@ -323,7 +324,12 @@ static void find_python_home(const char *path) {
      * library. sitecustomize adds this directory too, but it does not run
      * under -S, and the modules have to be importable without it.
      */
-    char *extension_path = format_runtime_path(path, "/lib/py3-" PLATFORM "-" ARCH);
+#ifdef MAC
+    /* On macOS they are beside the executable, in the app's MacOS directory or lib/py3-mac-universal. */
+    char *extension_path = format_runtime_path("", "");
+#else
+    char *extension_path = format_runtime_path(path, "/lib/py3-" RENPY_PLATFORM_NAME "-" RENPY_ARCH_NAME);
+#endif
     append_module_search_path(extension_path);
     free(extension_path);
 

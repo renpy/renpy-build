@@ -157,7 +157,7 @@ void call_prepare_python(void) {
 int SDL_main(int argc, char **argv) {
 
     init_environ();
-    setenv_workaround("RENPY_PLATFORM", PLATFORM "-" ARCH);
+    setenv_workaround("RENPY_PLATFORM", RENPY_PLATFORM_NAME "-" RENPY_ARCH_NAME);
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
 
 	call_prepare_python();

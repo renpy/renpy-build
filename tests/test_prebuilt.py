@@ -354,6 +354,82 @@ class MigrationTests(unittest.TestCase):
             with self.subTest(f"{library} {platform}-{arch}"):
                 self.assertEqual(prebuilt.builds_library(library, platform, arch), expected)
 
+    def test_obsolete_library_files_follow_what_is_built(self) -> None:
+        """Only what a target has stopped building is removed; a library it still builds must stay."""
+
+        mac = prebuilt.obsolete_library_files("mac", "arm64")
+        self.assertIn("lib/libz.a", mac)
+        self.assertIn("include/zlib.h", mac)
+        self.assertIn("lib/libffi.a", mac)
+        self.assertIn("include/openssl", mac)
+
+        linux = prebuilt.obsolete_library_files("linux", "x86_64")
+        self.assertIn("lib/libssl.a", linux)
+        self.assertNotIn("lib/libz.a", linux)
+        self.assertNotIn("include/zlib.h", linux)
+
+        ios = prebuilt.obsolete_library_files("ios", "arm64", migrated={"ios"})
+        self.assertNotIn("lib/libffi.a", ios)
+        self.assertIn("lib/libz.a", ios)
+
+        self.assertEqual(prebuilt.obsolete_library_files("android", "armeabi_v7a", migrated={"android"}), [])
+        self.assertEqual(prebuilt.obsolete_library_files("web", "wasm", migrated={"web"}), [])
+
+    def test_nothing_is_obsolete_before_a_platform_is_migrated(self) -> None:
+        """A platform still on its old build keeps every library that build installed."""
+
+        self.assertEqual(prebuilt.obsolete_library_files("ios", "arm64", migrated={"linux"}), [])
+        self.assertNotEqual(prebuilt.obsolete_library_files("ios", "arm64", migrated={"ios"}), [])
+
+    def test_dependents_are_rebuilt_when_their_library_is_removed(self) -> None:
+        """Removing a library reruns, for that target only, the tasks of the modules configured against it."""
+
+        markers = [
+            "build-freetype.mac-arm64",
+            "unpack-freetype.mac-arm64",
+            "build-libpng.mac-arm64",
+            "build-libpng.mac-x86_64",
+            "build-fribidi.mac-arm64",
+            "build-freetype.linux-x86_64",
+            "build-libpng.linux-x86_64",
+        ]
+
+        # zlib leaves macOS: everything configured against it runs again, but only for this target.
+        self.assertEqual(
+            prebuilt.dependents_to_rebuild("mac", "arm64", ["lib/libz.a"], markers),
+            ["build-freetype.mac-arm64", "build-libpng.mac-arm64", "unpack-freetype.mac-arm64"],
+        )
+
+        # Linux keeps zlib, so only bzip2's dependents run again there.
+        self.assertEqual(
+            prebuilt.dependents_to_rebuild("linux", "x86_64", ["lib/libbz2.a", "lib/libz.a"], markers),
+            ["build-freetype.linux-x86_64"],
+        )
+
+        # A library without dependents, such as OpenSSL, reruns nothing.
+        self.assertEqual(prebuilt.dependents_to_rebuild("mac", "arm64", ["lib/libssl.a"], markers), [])
+
+    def test_dependents_are_left_alone_once_the_library_is_gone(self) -> None:
+        """Nothing is rebuilt on later builds, or on a platform that still uses its old build."""
+
+        markers = ["build-freetype.mac-arm64", "build-libpng.mac-arm64", "build-libpng.ios-arm64"]
+
+        self.assertEqual(prebuilt.dependents_to_rebuild("mac", "arm64", [], markers), [])
+        self.assertEqual(prebuilt.dependents_to_rebuild("ios", "arm64", ["lib/libz.a"], markers, migrated={"mac"}), [])
+
+    def test_every_desktop_target_has_a_layout(self) -> None:
+        """Each target with a list of wanted extensions is unpacked through its platform's layout."""
+
+        for target in prebuilt.WANTED_EXTENSIONS:
+            platform, arch = target.split("-", 1)
+
+            with self.subTest(target):
+                self.assertIn(target, prebuilt.ARCHIVES)
+                self.assertIn(platform, prebuilt.LAYOUTS)
+
+                if platform == "mac":
+                    self.assertIn(arch, prebuilt.MAC_MIN_OS)
+
     def test_unknown_library_is_an_error(self) -> None:
         with self.assertRaises(ValueError):
             prebuilt.builds_library("zlibb", "linux", "x86_64")

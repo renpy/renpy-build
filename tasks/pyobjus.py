@@ -10,6 +10,10 @@ def annotate(c: Context):
     c.env("CFLAGS", "{{ CFLAGS }} -DOBJC_OLD_DISPATCH_PROTOTYPES=1")
     c.env("OBJCFLAGS", "{{ OBJCFLAGS }} -DOBJC_OLD_DISPATCH_PROTOTYPES=1")
 
+    if c.platform == "mac":
+        # Ren'Py's libffi isn't built for macOS; pyobjus uses the system's, whose headers the SDK keeps here.
+        c.env("CFLAGS", "{{ CFLAGS }} -I{{ cross }}/sdk/usr/include/ffi")
+
 
 @task(kind="arch", platforms="mac,ios")
 def unpack(c: Context):
