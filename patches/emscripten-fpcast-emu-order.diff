@@ -1,0 +1,34 @@
+--- a/tools/link.py	2026-12-29 09:35:16.156293134 -0500
++++ b/tools/link.py	2026-12-29 09:35:16.167036157 -0500
+@@ -306,13 +306,21 @@
+   # safe heap must run before post-emscripten, so post-emscripten can apply the sbrk ptr
+   if settings.SAFE_HEAP:
+     passes += ['--safe-heap']
++  fpcast_passes = []
+   if settings.EMULATE_FUNCTION_POINTER_CASTS:
+     # fpcast-emu must run before -Ox so that directize (inside -Ox) sees
+     # the rewritten table entries with matching types. It must also run
+     # before asyncify so the byn$fpcast-emu thunks get instrumented.
+-    passes += ['--fpcast-emu']
++    #
++    # Ren'Py: it must run after post-emscripten, which turns invoke_* calls
++    # into direct calls using the original signatures. Run the other way
++    # around, those calls target the fpcast-emu thunks with the wrong number
++    # of arguments, and wasm-opt fails.
++    fpcast_passes += ['--fpcast-emu']
+     if settings.MAIN_MODULE or settings.SIDE_MODULE:
+-      passes += ['--pass-arg=fpcast-emu-export-thunks']
++      fpcast_passes += ['--pass-arg=fpcast-emu-export-thunks']
++  if not optimizing:
++    passes += fpcast_passes
+   if optimizing:
+     # wasm-emscripten-finalize will strip the features section for us
+     # automatically, but if we did not modify the wasm then we didn't run it,
+@@ -324,6 +332,7 @@
+     passes += ['--post-emscripten']
+     if settings.SIDE_MODULE:
+       passes += ['--pass-arg=post-emscripten-side-module']
++    passes += fpcast_passes
+     passes += [building.opt_level_to_str(settings.OPT_LEVEL, settings.SHRINK_LEVEL)]
+     # when optimizing, use the fact that low memory is never used (1024 is a
+     # hardcoded value in the binaryen pass). we also cannot do it when the stack

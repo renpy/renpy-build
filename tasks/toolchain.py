@@ -115,8 +115,7 @@ def mockrt(c: Context):
 
 @task(platforms="web")
 def emsdk(c: Context):
-    # c.var("emsdk_version", "3.1.67")
-    c.var("emsdk_version", "5.0.2")
+    c.var("emsdk_version", "7.0.5")
 
     c.clean("{{ cross }}")
     c.clone("https://github.com/emscripten-core/emsdk/", directory="{{ cross }}")
@@ -124,6 +123,11 @@ def emsdk(c: Context):
     c.chdir("{{ cross }}")
     c.run("./emsdk install {{ emsdk_version }}")
     c.run("./emsdk activate {{ emsdk_version }}")
+
+    # Run fpcast-emu after post-emscripten. In emscripten's own order, a link that combines
+    # -sEMULATE_FUNCTION_POINTER_CASTS with setjmp or C++ exceptions fails in wasm-opt.
+    c.chdir("{{ cross }}/upstream/emscripten")
+    c.patch("emscripten-fpcast-emu-order.diff")
 
 
 @task(platforms="web")

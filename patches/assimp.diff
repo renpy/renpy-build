@@ -12,10 +12,15 @@ index c18c2baec..72c900459 100644
  #  define P2T_COMPILER_DLLIMPORT __declspec(dllimport)
  #elif defined(__GNUC__)
 diff --git a/contrib/poly2tri/poly2tri/common/shapes.h b/contrib/poly2tri/poly2tri/common/shapes.h
-index 3f4d1c02f..ac41a9f27 100644
+index 3f4d1c02f..14b3534d5 100644
 --- a/contrib/poly2tri/poly2tri/common/shapes.h
 +++ b/contrib/poly2tri/poly2tri/common/shapes.h
-@@ -39,9 +39,9 @@
+@@ -35,13 +35,14 @@
+ 
+ #include <cmath>
+ #include <cstddef>
++#include <ostream>
+ #include <stdexcept>
  #include <vector>
  
  
