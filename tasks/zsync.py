@@ -28,6 +28,16 @@ def build_linux(c: Context):
     c.run("""{{configure}} {{ cross_config }} --prefix="{{ install }}" """)
     c.run("""{{ make }}""")
 
+
+@task(kind="arch", platforms="linux", always=True)
+def install_linux(c: Context):
+    """
+    Copies the zsync binaries that build_linux left in the build directory into Ren'Py's library directory.
+    """
+
+    c.var("version", version)
+    c.chdir("zsync-{{ version }}")
+
     c.run("install -d {{ dlpa }}")
     c.run("install zsync zsyncmake {{ dlpa }}")
 
@@ -50,8 +60,12 @@ def build_mac(c: Context):
     c.run("""install zsync zsyncmake {{ install }}/mac""")
 
 
-@task(kind="platform", platforms="mac")
+@task(kind="platform", platforms="mac", always=True)
 def lipo_mac(c: Context):
+    """
+    Combines the per-architecture zsync binaries into universal ones, in Ren'Py's library directory and in
+    renpy.app.
+    """
 
     c.var("ac", "{{ renpy }}/renpy.app/Contents")
     c.var("acm", "{{ renpy }}/renpy.app/Contents/MacOS")
@@ -74,7 +88,11 @@ def lipo_mac(c: Context):
     lipo("zsyncmake")
 
 
-@task(kind="arch", platforms="windows")
+@task(kind="arch", platforms="windows", always=True)
 def install(c: Context):
+    """
+    Copies the prebuilt Windows zsync binaries into Ren'Py's library directory.
+    """
+
     c.run("install -d {{ dlpa }}")
     c.run("install {{ prebuilt }}/zsync.exe {{ prebuilt}}/zsyncmake.exe {{ dlpa }}")
