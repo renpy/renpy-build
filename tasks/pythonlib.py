@@ -210,12 +210,28 @@ truststore/
 """
 
 
+def install_calendar(c: Context, lib: Path, dist: Path):
+    """
+    Compiles a patched copy of the calendar module of the standard library in `lib` into `dist`, replacing the
+    unpatched one. `lib` is not changed, as it may be an unpacked archive that later builds use again.
+
+    Without the patch, importing calendar, and so requests and _strptime, fails under Wine.
+    """
+
+    c.clean()
+    c.copy(str(lib / "calendar.py"), "{{ build }}/calendar.py")
+    c.patch("python-calendar-strftime.diff")
+    c.compile("{{ build }}/calendar.py")
+    c.copy("{{ build }}/calendar.pyc", str(dist / "calendar.pyc"))
+
+
 def build_stdlib(c: Context, search: list[Path], dist: Path, strict: bool):
     """
     Fills the directory `dist` with the .pyc files of the modules PY3_MODULES allows, taken from the directories
     in `search`, and with Ren'Py's sitecustomize and sysconfig modules and certifi's certificates. `dist` must be
-    empty. If `strict`, a rule that matches no module is an error, since it means a module Ren'Py expects to
-    ship was not found.
+    empty. The first directory in `search` must be the standard library, which calendar is patched from. If
+    `strict`, a rule that matches no module is an error, since it means a module Ren'Py expects to ship was not
+    found.
     """
 
     rules = set(PY3_MODULES.split())
@@ -251,6 +267,8 @@ def build_stdlib(c: Context, search: list[Path], dist: Path, strict: bool):
 
     if strict and (rules - used_rules):
         raise Exception(f"Unused rules: {rules - used_rules}")
+
+    install_calendar(c, search[0], dist)
 
     c.var("stdlib_dist", dist)
 

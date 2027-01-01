@@ -1,0 +1,15 @@
+Import calendar where strftime rejects %OB, as Wine's does.
+https://github.com/python/cpython/issues/155245
+
+--- a/calendar.py
++++ b/calendar.py
+@@ -146,6 +146,9 @@
+ try:
+     standalone_month_name = _localized_month('%OB')
+     standalone_month_abbr = _localized_month('%Ob')
++    # The names are formatted when they are read, so read them here, where
++    # a strftime that rejects '%OB', such as Wine's, is handled.
++    list(standalone_month_name), list(standalone_month_abbr)
+ except ValueError:
+     standalone_month_name = month_name
+     standalone_month_abbr = month_abbr
