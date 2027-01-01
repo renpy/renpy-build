@@ -44,7 +44,7 @@ sudo apt-get install --no-install-recommends -y \
     debootstrap \
     libgmp-dev libmpfr-dev libmpc-dev \
     bc \
-    cmake ninja-build \
+    cmake ninja-build meson \
     libassimp-dev \
     libavcodec-dev \
     libavformat-dev \
